@@ -56,9 +56,13 @@ ADDRESS_CHECK_SECONDS = 600
 # seconds of the door being unlocked.
 DOOR_POLL_SECONDS = 15
 
-# How often each beacon is asked whether it is still there (beaconwatch.py).
-# One short HTTP exchange per beacon; two missed in a row is an alert.
-BEACON_CHECK_SECONDS = 60
+# How often the network watch asks everything whether it is still there --
+# the router, the internet, DNS, the NAS, the boxes, the beacons and the other
+# devices (netwatch.py). A knock or a short HTTP exchange each, all at once on
+# the watch's own thread; two missed in a row is an alert. The lights are not
+# asked by it: they are judged on what the address check below already reads
+# every ADDRESS_CHECK_SECONDS.
+NETWORK_CHECK_SECONDS = 60
 
 EVENT_PLAY = 'play'
 EVENT_PAUSE = 'pause'
@@ -72,6 +76,24 @@ CONTENT_EVERYTHING = 2
 # Kodi's fullscreen video window; used as a fallback when the boolean
 # condition is unavailable on a given build.
 WINDOW_FULLSCREEN_VIDEO = 12005
+
+
+class _NoSender(object):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _sender(app, label, generic=False):
+    """app.sent_by(label), started afresh -- see ParagonHome.sent_by. Work
+    the loop starts can run inside a sequence's pause, and is not that
+    sequence's doing. Nothing for a stand-in session without it."""
+    sent_by = getattr(app, 'sent_by', None)
+    if sent_by is None:
+        return _NoSender()
+    return sent_by(label, generic=generic, fresh=True)
 
 
 class GoveePlayer(xbmc.Player):
@@ -171,18 +193,18 @@ class DoorPoller(object):
         return taken
 
 
-class BeaconPoller(object):
-    """Asks every beacon what it is doing once a BEACON_CHECK_SECONDS, on its
-    own thread (an unplugged one takes the whole timeout to not answer), and
-    keeps the notices for the service loop to show -- see
-    GoveeService._check_beacons and beaconwatch.BeaconWatch."""
+class NetworkPoller(object):
+    """Runs the network watch once a NETWORK_CHECK_SECONDS, on its own
+    thread (a router that is down takes every knock's whole timeout to not
+    answer), and keeps the notices for the service loop to show -- see
+    GoveeService._check_network and netwatch.NetworkWatch. Nothing on a
+    satellite: the master watches, or every TV in the house would say it."""
 
-    def __init__(self, service, transport=None):
-        import beaconwatch
+    def __init__(self, service, watch=None):
+        import netwatch
 
         self.service = service
-        self.watch = beaconwatch.BeaconWatch()
-        self.transport = transport
+        self.watch = watch or netwatch.NetworkWatch()
         self._found = []
         self._lock = threading.Lock()
         self._stopping = threading.Event()
@@ -191,7 +213,7 @@ class BeaconPoller(object):
     def start(self):
         if self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._run, name='beacon watch')
+        self._thread = threading.Thread(target=self._run, name='network watch')
         self._thread.daemon = True
         self._thread.start()
 
@@ -199,45 +221,24 @@ class BeaconPoller(object):
         self._stopping.set()
 
     def _run(self):
-        while not self._stopping.wait(BEACON_CHECK_SECONDS):
+        while not self._stopping.wait(NETWORK_CHECK_SECONDS):
             try:
                 self.poll()
             except Exception as exc:
-                utils.log('Beacon watch: %s' % exc)
-
-    def beacons(self):
-        """The beacons to watch: none on a satellite (the master watches them,
-        or every television in the house would say so), none with the alerts
-        switched off."""
-        app = self.service.app
-        if app.satellite_mode or not utils.get_bool('beacon_alerts', True):
-            return []
-        return [device for device in app.enabled_devices
-                if device.driver == 'speaker' and device.ip]
+                utils.log('Network watch: %s' % exc)
 
     def poll(self):
-        """One round: each beacon asked once. The notices it gave."""
-        from speaker_driver import SpeakerDriver
-        from speaker_lan import SpeakerError, SpeakerTransport
-
-        transport = self.transport or SpeakerTransport(timeout=4.0)
-        self.watch.repeat = max(0, utils.get_int('beacon_alert_repeat', 5)) * 60
-        answers = []
-        for device in self.beacons():
-            try:
-                transport.status(device.ip, SpeakerDriver._port(device))
-                answered = True
-            except SpeakerError as exc:
-                utils.debug('Beacon watch: %s did not answer: %s'
-                            % (device.name, exc))
-                answered = False
-            answers.append((device.device_id, device.name or device.ip,
-                            answered))
-        found = self.watch.check(answers)
+        """One round. The notices it gave, as (message, why)."""
+        found = self.watch.round(self.service.app)
         if found:
             with self._lock:
                 self._found.extend(found)
         return found
+
+    def take_reading(self, states):
+        """The address check's sweep of the LAN lights, for the next round
+        to judge. Called on the loop's thread; nothing is asked here."""
+        self.watch.take_reading(states)
 
     def take(self):
         """The notices since the last take, oldest first."""
@@ -271,7 +272,7 @@ class GoveeService(xbmc.Monitor):
         # does not rebuild it. See _apply_remote_settings.
         self._remote_signature = None
         self._door = DoorPoller(self)
-        self._beacons = BeaconPoller(self)
+        self._network = NetworkPoller(self)
         self.player = GoveePlayer().attach(self)
 
     # -- lifecycle ---------------------------------------------------------
@@ -508,7 +509,11 @@ class GoveeService(xbmc.Monitor):
         if event is not None:
             self._pending = None
             try:
-                self.handle(event)
+                # The scene applied says so inside. Fresh: this runs inside a
+                # sequence's pause too, and what playback switches then is
+                # not that sequence's doing.
+                with _sender(self.app, 'playback lighting', generic=True):
+                    self.handle(event)
             except Exception as exc:
                 # A failing light must never take the service down; it would
                 # stop reacting to playback for the rest of the Kodi session.
@@ -579,8 +584,18 @@ class GoveeService(xbmc.Monitor):
             return []
         self._last_address_check = moment
         remote = self._remote
-        return self.app.check_addresses(
-            heard=remote.take_reading if remote is not None else None)
+        network = self._network
+
+        def heard(states):
+            # The phone shows what the sweep heard, and the network watch
+            # judges the lights that should be on by it -- the one reading,
+            # so a light is never asked twice and the Govee port is never
+            # shared between two threads.
+            if remote is not None:
+                remote.take_reading(states)
+            network.take_reading(states)
+
+        return self.app.check_addresses(heard=heard)
 
     def _check_sequences(self, now=None):
         """Run anything the clock says is due.
@@ -627,13 +642,14 @@ class GoveeService(xbmc.Monitor):
             self._mark_sequence(False)
         return ran
 
-    def _check_beacons(self):
-        """The beacon watch's notices, shown from this loop rather than from
-        its thread. On screen for 30 seconds, whatever the notifications
-        setting says: an alert that can be missed is no alert (the beacon
-        alerts have their own switch)."""
-        for message in self._beacons.take():
-            utils.log('Beacon watch: %s' % message)
+    def _check_network(self):
+        """The network watch's notices, shown from this loop rather than
+        from its thread. On screen for 30 seconds, whatever the notifications
+        setting says: an alert that can be missed is no alert (the watch has
+        its own switches). Why it is down goes to the log, not the screen."""
+        for message, why in self._network.take():
+            utils.log('Network watch: %s%s'
+                      % (message, ' (%s)' % why if why else ''))
             utils.force_notify(message, millis=30000)
 
     def _check_door(self):
@@ -698,7 +714,7 @@ class GoveeService(xbmc.Monitor):
                 utils.log('Startup discovery failed: %s' % exc, xbmc.LOGERROR)
 
         self._door.start()
-        self._beacons.start()
+        self._network.start()
 
         while not self.abortRequested():
             # Cycling scenes are stepped here rather than on a timer of their
@@ -723,9 +739,9 @@ class GoveeService(xbmc.Monitor):
                 utils.log('Door watch failed: %s' % exc, xbmc.LOGERROR)
 
             try:
-                self._check_beacons()
+                self._check_network()
             except Exception as exc:
-                utils.log('Beacon alerts failed: %s' % exc, xbmc.LOGERROR)
+                utils.log('Network alerts failed: %s' % exc, xbmc.LOGERROR)
 
             try:
                 self._check_satellite()
@@ -748,7 +764,7 @@ class GoveeService(xbmc.Monitor):
                 break
 
         self._door.stop()
-        self._beacons.stop()
+        self._network.stop()
 
         # Before the log line: a phone waiting on a command should be told the
         # service has gone rather than sit there until its own timeout.

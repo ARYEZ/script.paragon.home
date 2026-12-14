@@ -1687,22 +1687,83 @@ table follows, for the same reason.
 ---
 
 
-### Beacon alerts
+### Network watch
 
-The master asks every beacon what it is doing once a minute. One that misses
-two answers in a row -- unplugged, off the Wi-Fi, its script stopped -- is
-said to be offline on the TV, for 30 seconds:
+The master watches the whole house once a minute, from a thread of its own,
+and says on the TV -- for 30 seconds, whatever the notifications setting --
+when something stops answering and when it is back:
 
-    Beacon1 is offline
-    Beacon1 is still offline: Current Downtime 6 minutes
-    Beacon1 is back online: Total Downtime 13 minutes
+    NAS is offline
+    NAS is still offline: Current Downtime 6 minutes
+    NAS is back online: Total Downtime 13 minutes
 
-The reminder comes every 5 minutes while it stays gone, and the last one when
-it answers again, with how long it was away counted from the first missed
-answer. These are the words Paragon Transit uses for a Kodi box, so the two
-read alike. **Settings - Beacons** switches the alerts off and sets the
-reminder (0 for none). A satellite asks nothing and says nothing: the master
-watches the beacons, or every TV in the house would say it.
+These are the words Paragon Transit uses for a box, and the beacon alerts
+before this. Offline means two missed checks in a row, not one; the reminder
+comes every 5 minutes while it stays gone (0 for none); the downtime counts
+from the first missed check.
+
+**What it asks, inside out.** This box's own connection, then the router,
+then the internet, then name lookups (DNS), then the NAS, each TV box, each
+beacon, up to three other devices, and the lights. Only the first link that
+failed is said: with the router down, "Router is offline" and nothing else,
+and everything behind it reads *unknown - the router is down* -- not counted,
+not said, and no "back online" when the router returns. The internet only
+stands in front of DNS; the NAS and the boxes are still asked with it down.
+
+* **Router, NAS, other devices** -- a knock: a connection opened and closed on
+  a port it serves (80/443/53 for the router; 445/80/443/22 for the rest). An
+  answer of any kind, even a refusal, is "there". Three knocks a check, for a
+  reply time. No ping command.
+* **Internet** -- a knock on 1.1.1.1 and 8.8.8.8. **DNS** -- this box's own
+  lookups, plus a question each to the router's DNS and 1.1.1.1, so a failure
+  says whose DNS it was.
+* **TV boxes** -- the boxes in Paragon Transit's list (its places.json), if
+  Transit is installed, less this box. Each is asked JSON-RPC `JSONRPC.Ping`
+  on Transit's remote-control port (8080 unless Transit says otherwise, with
+  Transit's username and password). Kodi and PR7-TV both answer it; any HTTP
+  answer at all, even a wrong password, is a box that is up.
+* **Beacons** -- each beacon's `GET /status`, as before.
+* **Lights and plugs** -- see below.
+
+The knock and the DNS check are Paragon Transit's (network.py), so the two
+add-ons agree on what is down.
+
+**Lights and plugs that should be on.** Paragon Home remembers, for every
+device, the last power command it sent, when, and what sent it -- a sequence
+(with today's rerack when the schedule ran it: "Rising, Alpha"), a scene, the
+phone, the speed dial, the Kodi menu -- in `power_log.json`, so it survives a
+restart. A light or plug it last turned **on** that then reads **off**, or
+does not answer, on two checks in a row is said:
+
+    Hall Lamp should be on but isn't answering (turned on by Rising, Alpha, 5:00 am)
+    Hall Lamp should be on but is off (turned on by the phone, 9:12 pm)
+    Hall Lamp is still off: Current Downtime 20 minutes
+    Hall Lamp is on again: Total Downtime 25 minutes
+
+A light last turned off is never watched: unplugged, or switched on by hand,
+it is doing nothing it was told not to. Only lights and plugs read over the
+LAN are watched -- never a Govee-cloud or SwitchBot device, whose requests are
+rationed -- and they are not asked by the watch at all: the check is the
+service's own ten-minute sweep of the LAN devices (the one that finds lights
+that moved), so a light is checked every ten minutes and said after about
+twenty. A plug's outlets count one by one; a whole-plug command counts for
+each outlet. A satellite that switches a light tells the master, through the
+master's web remote, so the bedroom box turning off a lamp the master turned
+on is not taken for a lamp that should be on.
+
+**History.** Each outage is kept with when it started and how long it lasted
+(a single missed check is a "brief drop"), with a CSV line per check per day
+for a spreadsheet: `network/history.json` and `network/network-YYYY-MM-DD.csv`
+in the add-on's folder, kept 14 days.
+
+**Where to see it.** The web remote's **Network** tab lists everything with
+its state, reply time and the recent history (its label turns red with a count
+when something is down). The Kodi menu has a **Network** entry with the same.
+
+**Settings - Network watch** switches the watch, each kind of thing and the
+reminder; a blank router or NAS address leaves it out. A satellite asks
+nothing and says nothing: the master watches, or every TV in the house would
+say it.
 
 ## Smart plugs (Tuya)
 

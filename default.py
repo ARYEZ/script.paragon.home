@@ -270,10 +270,16 @@ def main():
         return
 
     try:
-        if run_action(app, params, utils):
-            return
-        import gui
-        gui.ControlPanel(app).run()
+        # Whatever this switches was switched from Kodi: a shortcut -- a
+        # remote button, a favourite -- or the menus. A scene or sequence it
+        # runs names itself inside (see ParagonHome.sent_by).
+        shortcut = (params.get('action') or '').lower() not in ('', 'panel')
+        with app.sent_by('a Kodi shortcut' if shortcut else 'the Kodi menu',
+                         generic=True):
+            if run_action(app, params, utils):
+                return
+            import gui
+            gui.ControlPanel(app).run()
     except Exception as exc:
         utils.log('Unhandled error: %s' % exc, xbmc.LOGERROR)
         import traceback

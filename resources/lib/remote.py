@@ -45,13 +45,14 @@ import xbmc
 import xbmcvfs
 
 import addon_utils as utils
+import netwatch
 import scenes as scene_lib
 import sequences as sequence_lib
 import reracks as rerack_lib
 import speeddial as dial_lib
 import tv
-from compat import (BaseHTTPRequestHandler, HTTPServer, ThreadingMixIn,
-                    same_secret, to_bytes, to_text)
+from compat import (BaseHTTPRequestHandler, HTTPServer, Request,
+                    ThreadingMixIn, same_secret, to_bytes, to_text, urlopen)
 from devices import (CAP_BRIGHTNESS, CAP_COLOR, CAP_COLOR_TEMP, CAP_COMMANDS,
                      CAP_LOCK, CAP_PLAYBACK, CAP_POSITION, CAP_POWER, CAP_STATE,
                      CAP_UNLOCK, DRIVER_LABELS, describe_free)
@@ -116,7 +117,7 @@ COOKIE_NAME = 'paragon_remote'
 IMMEDIATE = ('on', 'off', 'toggle', 'brightness', 'color', 'temp', 'scene',
              'command', 'position', 'states', 'cancel_sequence', 'lock',
              'unlock', 'pause', 'resume', 'volume', 'beacons',
-             'skip_run', 'unskip_run', 'stop_all', 'let_go')
+             'skip_run', 'unskip_run', 'stop_all', 'let_go', 'power_note')
 # A dial press can be anything a step can be, including a sequence with an hour
 # of pauses in it, so it waits like one rather than being answered inline.
 # A satellite copying from its master reads five files over SSH, each with its
@@ -176,6 +177,14 @@ ACTIONABLE = frozenset([CAP_POWER, CAP_BRIGHTNESS, CAP_COLOR, CAP_COLOR_TEMP,
 # seconds while it is open -- so they are not written to the log, where a
 # line every three seconds would bury the one that says who ran a sequence.
 READS = ('states', 'beacons')
+
+# A satellite telling the master what it switched (ParagonHome.note_power).
+# One per light switched on that box, so not logged either: the record it
+# writes is the log of it.
+QUIET = READS + ('power_note',)
+
+# How long a satellite waits on its master to take a power note.
+NOTE_TIMEOUT = 5
 
 # The page reads every device when it is opened, so a lamp that was already
 # on shows as on without anybody pressing anything. Opening it twice in a
@@ -520,7 +529,7 @@ def describe_job(action, params, app=None):
     find out what that was. A target the page sent as a device id is said
     by the device's name, when the session is there to ask.
     """
-    if action in READS:
+    if action in QUIET:
         return None
     params = params or {}
     name = to_text(params.get('name') or params.get('value') or '')
@@ -557,6 +566,33 @@ def _one_device(app, target):
     if found and len(found) == 1:
         return found[0]
     return None
+
+
+def send_power_notes(master_ip, notes, port=None, opener=None):
+    """Hand a satellite's power commands to its master's web remote.
+
+    The way a satellite's speed dial already reaches the master: the API
+    token in a header, copied down in remote.json, and no PIN. Raises on
+    failure; the caller is a thread of its own and logs why. `opener` is
+    urlopen, or a test's stand-in.
+    """
+    host = (master_ip or '').strip()
+    if not host:
+        raise ValueError('no master address is set')
+    token = ensure_token()
+    if not token:
+        raise ValueError('there is no token for the master')
+    port = port or utils.get_int('remote_port', DEFAULT_PORT)
+    body = json.dumps({'action': 'power_note', 'notes': list(notes)})
+    request = Request('http://%s:%d/api/action' % (host, int(port)),
+                      data=to_bytes(body))
+    request.add_header(TOKEN_HEADER, token)
+    request.add_header('Content-Type', 'application/json')
+    answer = (opener or urlopen)(request, timeout=NOTE_TIMEOUT)
+    try:
+        return answer.getcode()
+    finally:
+        answer.close()
 
 
 def perform(app, action, params, sleep_func=None, on_step=None):
@@ -755,6 +791,23 @@ def perform(app, action, params, sleep_func=None, on_step=None):
         states = app.controller.get_states(beacons) if beacons else {}
         return {'ok': True, 'message': 'Read %d beacon(s)' % len(states),
                 'states_update': states}
+
+    if action == 'power_note':
+        # From a satellite (send_power_notes): what it switched, so the
+        # master's network watch does not take a lamp the bedroom box turned
+        # off for one that should be on.
+        notes = params.get('notes')
+        if not isinstance(notes, list):
+            return {'ok': False, 'message': 'That needs the notes'}
+        taken = 0
+        for note in notes[:200]:
+            if not isinstance(note, dict):
+                continue
+            by = to_text(note.get('by') or '')[:80]
+            if app.take_power_note(to_text(note.get('target') or ''),
+                                   note.get('power'), by) is not None:
+                taken += 1
+        return {'ok': True, 'message': 'Noted %d' % taken}
 
     if action == 'dial':
         try:
@@ -1140,7 +1193,20 @@ def snapshot(app, states=None, allow_sequences=True):
         # The television half. Its own key, because it is its own add-on and
         # this box may well not have it.
         'tv': tv.snapshot(),
+        # The network watch's last round and its history, or None -- on a
+        # satellite, with the watch off, or before its first round. Read
+        # from what the watch's thread wrote (netwatch.view), and only again
+        # when that changed: this is rebuilt every two seconds.
+        'network': _network(app),
     }
+
+
+def _network(app):
+    try:
+        return netwatch.view(satellite=app.satellite_mode)
+    except Exception as exc:
+        utils.log('Web remote: could not read the network watch: %s' % exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1554,6 +1620,22 @@ class _Handler(BaseHTTPRequestHandler):
                                {'ok': False, 'message': 'No answer'})
 
 
+class _NoSender(object):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _sender(app, label):
+    """app.sent_by(label), or nothing for a stand-in session without it."""
+    sent_by = getattr(app, 'sent_by', None)
+    if sent_by is None:
+        return _NoSender()
+    return sent_by(label, generic=True, fresh=True)
+
+
 class _Server(ThreadingMixIn, HTTPServer):
     """A thread per request, none of which outlive Kodi."""
 
@@ -1744,8 +1826,14 @@ class RemoteServer(object):
             if claimed:
                 self.sequence_running = True
             try:
-                result = perform(app, job.action, job.params,
-                                 sleep_func=sleep_func, on_step=on_step)
+                # Whatever this switches was switched by the phone -- or by
+                # the sequence or scene it ran, which say so inside. Fresh,
+                # not nested: this runs inside a sequence's pause as well,
+                # and the phone pressed then is not that sequence.
+                with _sender(app, 'the speed dial' if job.action == 'dial'
+                             else 'the phone'):
+                    result = perform(app, job.action, job.params,
+                                     sleep_func=sleep_func, on_step=on_step)
             except Exception as exc:
                 # A failing light must never take the service down, and must
                 # never leave the phone waiting for an answer that is not
@@ -2178,6 +2266,33 @@ button.wide { width: 100%; }
    fixed column so the names line up with each other down the page. It is there
    because the position is the thing worth learning -- a slot's number never
    moves. */
+/* -- the network --------------------------------------------------------- */
+
+.netcheck { color: var(--muted); font-size: 12px; margin: 0 0 10px; }
+.netrow .nethead {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 10px;
+}
+.netrow .name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.netrow .netstate {
+  flex: none; font-family: var(--display); font-weight: 700;
+  font-size: 12px; letter-spacing: 1.4px; text-transform: uppercase;
+  color: var(--muted);
+}
+.netrow.up .netstate { color: var(--text); }
+.netrow.missed .netstate { color: var(--orange); }
+.netrow.down { border-color: var(--red); }
+.netrow.down .netstate { color: var(--red); }
+.netrow .nettext { color: var(--sub); font-size: 13px; margin-top: 4px;
+                   overflow-wrap: anywhere; }
+.netrow .where { color: var(--dim); font-size: 12px; letter-spacing: 1px;
+                 margin-top: 3px; }
+.nethistory .netline {
+  font-size: 13px; color: var(--sub); padding: 7px 0;
+  border-bottom: 1px solid var(--line); overflow-wrap: anywhere;
+}
+.netnone { color: var(--muted); font-size: 13px; margin: 0; }
+
 /* -- beacons ------------------------------------------------------------- */
 
 .beacon .now { margin-top: 4px; }
@@ -2674,6 +2789,14 @@ footer button { flex: 1 1 auto; }
   cursor: pointer;
 }
 .tabs button.on { color: var(--text); border-bottom-color: var(--orange); }
+/* Five of them do not fit a phone in one line at that size: they wrap, a
+   little tighter, rather than pushing the page sideways. */
+@media (max-width: 559px) {
+  .tabs { flex-wrap: wrap; gap: 2px; margin-left: 0; min-width: 0; }
+  .tabs button { padding: 6px 8px; letter-spacing: 1px; }
+}
+/* Something is down: the tab says so in red, whichever tab is showing. */
+.tabs button.alert { color: var(--red); }
 
 /* -- where the two halves differ ---------------------------------------- */
 
@@ -3066,6 +3189,7 @@ button.chan {
         <button data-tab="home" class="on">Home</button>
         <button data-tab="dial" id="dialTab" hidden>Dial</button>
         <button data-tab="beacons" id="beaconsTab" hidden>Beacons</button>
+        <button data-tab="network" id="networkTab" hidden>Network</button>
         <button data-tab="tv" id="tvTab" hidden>TV</button>
       </div>
       <p class="status" id="status"></p>
@@ -3157,6 +3281,24 @@ button.chan {
     <section>
       <h2 class="eyebrow">Beacons</h2>
       <div class="stack" id="beacons"></div>
+    </section>
+    </div>
+   </div>
+
+   <!-- The network watch: everything the master asks once a minute, inside
+        out, how each is, and what dropped and for how long. Only on the
+        master, once the watch has had its first round. -->
+   <div id="networkPanel" hidden>
+    <div class="pane">
+    <section>
+      <h2 class="eyebrow">Network</h2>
+      <p class="netcheck" id="netChecked"></p>
+      <div class="stack" id="netList"></div>
+    </section>
+    <section>
+      <h2 class="eyebrow">History</h2>
+      <div class="nethistory" id="netHistory"></div>
+      <p class="netnone" id="netNoHistory" hidden>Nothing has dropped.</p>
     </section>
     </div>
    </div>
@@ -4622,6 +4764,7 @@ function showTab(which) {
   if (state) {
     if (which === 'dial' && !(state.dial || []).length) { which = 'home'; }
     if (which === 'beacons' && !beaconList().length) { which = 'home'; }
+    if (which === 'network' && !networkState()) { which = 'home'; }
     if (which === 'tv' && !tvState().installed) { which = 'home'; }
   }
   var tabs = document.querySelectorAll('#tabs button');
@@ -4631,8 +4774,47 @@ function showTab(which) {
   document.getElementById('homePanel').hidden = which !== 'home';
   document.getElementById('dialPanel').hidden = which !== 'dial';
   document.getElementById('beaconsPanel').hidden = which !== 'beacons';
+  document.getElementById('networkPanel').hidden = which !== 'network';
   document.getElementById('tvPanel').hidden = which !== 'tv';
   try { localStorage.setItem('paragon.tab', which); } catch (ignored) {}
+}
+
+/* The network watch's last round, or null: a satellite, the watch switched
+   off, or no round yet. */
+function networkState() {
+  return (state && state.network) || null;
+}
+
+/* Rebuilt whole on every snapshot: there is nothing on it to hold a thumb,
+   and it changes once a minute. */
+function renderNetwork() {
+  var net = networkState();
+  var tab = document.getElementById('networkTab');
+  tab.hidden = !net;
+  if (!net) { return; }
+  var down = net.down || 0;
+  tab.textContent = down ? 'Network (' + down + ')' : 'Network';
+  tab.classList.toggle('alert', down > 0);
+  document.getElementById('netChecked').textContent = net.checked || '';
+  var list = document.getElementById('netList');
+  list.textContent = '';
+  (net.items || []).forEach(function (item) {
+    var row = el('div', 'card netrow ' + (item.state || 'unknown'));
+    var head = el('div', 'nethead');
+    head.appendChild(el('span', 'name', item.name));
+    head.appendChild(el('span', 'netstate', item.word || ''));
+    row.appendChild(head);
+    row.appendChild(el('div', 'nettext', item.text || ''));
+    if (item.address) { row.appendChild(el('div', 'where', item.address)); }
+    list.appendChild(row);
+  });
+  var lines = net.history || [];
+  var history = document.getElementById('netHistory');
+  history.textContent = '';
+  lines.forEach(function (line) {
+    history.appendChild(el('div', 'netline', line));
+  });
+  document.getElementById('netNoHistory').hidden = !!lines.length;
 }
 
 function beaconList() {
@@ -4898,7 +5080,8 @@ function renderTv() {
   // The bar shows as soon as there is anywhere else to go, which is either
   // half: a house with a dial and no television still needs it.
   document.getElementById('tabs').hidden =
-    !here && !(state.dial || []).length && !beaconList().length;
+    !here && !(state.dial || []).length && !beaconList().length
+    && !networkState();
   if (!here) {
     document.getElementById('tvPanel').hidden = true;
     return;
@@ -4928,6 +5111,7 @@ function render() {
   // to know whether there is a dial to show it for.
   renderDial();
   renderBeacons();
+  renderNetwork();
   renderTv();
   // Re-decided now that there is something to decide with. At load there was
   // no snapshot, so a remembered tab was taken on trust; this is where a

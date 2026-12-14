@@ -680,4 +680,5 @@ def build_hub(settings):
     return Hub(drivers=drivers, log_func=settings.get('log_func'),
                allow_unlock=bool(settings.get('allow_unlock', False)),
                confirm_unlock=bool(settings.get('confirm_unlock', False)),
+               on_power=settings.get('on_power'),
                on_moved=settings.get('on_moved'))

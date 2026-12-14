@@ -24,6 +24,7 @@ import palette as palette_lib
 import reracks as rerack_lib
 import sequences as sequence_lib
 import scenes as scene_lib
+import netwatch
 import speeddial as dial_lib
 import voice as voice_lib
 from devices import (CAP_BRIGHTNESS, CAP_COLOR, CAP_COLOR_TEMP,
@@ -225,6 +226,12 @@ class ControlPanel(object):
                          self.satellite_menu))
         else:
             rows.append(('Reracks...', self.rerack_menu))
+        # The master watches the network; a satellite has nothing to show.
+        network = netwatch.view(satellite=self.app.satellite_mode)
+        if network is not None:
+            rows.append((('Network: %d down' % network['down'])
+                         if network['down'] else 'Network...',
+                         self.network_menu))
         rows.extend([
             # A satellite does not search: the master decides which devices
             # the house has, and this is the row that gets them.
@@ -243,6 +250,41 @@ class ControlPanel(object):
             return BACK
         rows[choice][1]()
         return None
+
+    # -- the network watch ---------------------------------------------------
+
+    def network_menu(self):
+        """What the network watch found on its last round, one line each,
+        inside out, and its history -- the web remote's Network tab, on the
+        television. Read from what the service wrote: these menus are their
+        own interpreter and ask nothing themselves."""
+        while True:
+            network = netwatch.view(satellite=self.app.satellite_mode)
+            if network is None:
+                _dialog().ok(utils.ADDON_NAME,
+                             'The network watch has nothing to show yet. It '
+                             'runs on the master, once a minute.')
+                return
+            items = network['items']
+            rows = ['%s: %s' % (item['name'], item['text']) for item in items]
+            rows.append('History (%d)...' % len(network['history']))
+            choice = _select('Network - %s' % network['checked'], rows)
+            if choice == BACK:
+                return
+            if choice == len(items):
+                self.network_history(network['history'])
+                continue
+            item = items[choice]
+            _dialog().ok(item['name'], '\n'.join(
+                [item['word'], item['text']] +
+                ([item['address']] if item['address'] else [])))
+
+    @staticmethod
+    def network_history(lines):
+        if not lines:
+            _dialog().ok(utils.ADDON_NAME, 'Nothing has dropped.')
+            return
+        _select('Network history', lines)
 
     # -- drivers -----------------------------------------------------------
 

@@ -26,6 +26,7 @@ if PY2:  # pragma: no cover - exercised on Kodi 17.6 only
 
     from BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
     from SocketServer import ThreadingMixIn
+    from httplib import HTTPException
 
     string_types = (str, unicode)  # noqa: F821 - `unicode` only exists on PY2
     text_type = unicode  # noqa: F821
@@ -35,6 +36,7 @@ else:
     from urllib.parse import urlencode, unquote, parse_qs
 
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.client import HTTPException
     from socketserver import ThreadingMixIn
 
     string_types = (str,)
@@ -46,8 +48,8 @@ urlopen = _urllib_request.urlopen
 __all__ = [
     'PY2', 'HTTPError', 'URLError', 'urlencode', 'unquote', 'parse_qs',
     'Request', 'urlopen', 'BaseHTTPRequestHandler', 'HTTPServer',
-    'ThreadingMixIn', 'string_types', 'text_type', 'to_text', 'to_bytes',
-    'to_native', 'same_secret',
+    'ThreadingMixIn', 'HTTPException', 'string_types', 'text_type',
+    'to_text', 'to_bytes', 'to_native', 'same_secret',
 ]
 
 

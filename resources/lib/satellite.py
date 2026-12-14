@@ -89,6 +89,10 @@ NEVER_SHARED = (
     'cycle.json',
     'run_skips.json',
     'automation_hold.json',
+    # What each box last switched (ParagonHome.note_power). A satellite's own
+    # commands are handed to the master as they happen instead -- see
+    # remote.send_power_notes -- and the network watch is the master's.
+    'power_log.json',
 )
 
 SSH_TIMEOUT = 5

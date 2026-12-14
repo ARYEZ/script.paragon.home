@@ -4319,6 +4319,26 @@ class TestSkippingOneRun(unittest.TestCase):
         self.at(hour, minute, day)
         return app.run_due_phases(now=self.when)
 
+    def test_what_the_schedule_switches_says_todays_rerack(self):
+        """The network watch's "turned on by Rising, Delta, 7:00 am": a
+        phase says its rerack, a sequence's own time today's."""
+        app = self.app()
+        turn = self.recorder.turn
+
+        def noted(device, on):
+            turn(device, on)
+            app.note_power(device, on)
+
+        self.recorder.turn = noted
+        self.run_phases(app, 7, 0)
+        self.assertEqual(app.power_log['LAMP']['by'], 'Rising, Delta')
+        self.at(6, 50)
+        app.run_due_sequences(now=self.when)
+        self.assertEqual(app.power_log['POT']['by'], 'Coffee, Delta')
+        app.run_sequence(app.sequence_by_name('Movie'), announce=False)
+        self.assertEqual(app.power_log['FAN']['by'], 'Movie',
+                         'a run by hand said a rerack')
+
     # -- what is coming ------------------------------------------------------
 
     def test_the_upcoming_runs_are_the_ones_the_schedule_would_make(self):
@@ -4621,9 +4641,50 @@ class TestTheBeaconWatch(unittest.TestCase):
         self.assertEqual(self.beaconwatch.minutes(61), '1 minute')
         self.assertEqual(self.beaconwatch.minutes(150), '3 minutes')
 
+    def test_long_downtimes_read_in_hours_as_transit_says_them(self):
+        self.assertEqual(self.beaconwatch.minutes(3900), '1 hour 5 minutes')
+        self.assertEqual(self.beaconwatch.minutes(7200), '2 hours')
+        self.assertEqual(self.beaconwatch.minutes(3600 + 60), '1 hour 1 minute')
+
+    def test_a_round_that_could_not_tell_says_and_counts_nothing(self):
+        """None: the router was down, so the beacon behind it was not really
+        asked. It neither adds a miss nor answers one."""
+        watch = self.watch()
+        self.round(watch, False)
+        self.assertEqual(self.round(watch, None), [])
+        self.assertEqual(self.round(watch, None), [])
+        self.assertEqual(self.round(watch, False), ['Beacon1 is offline'],
+                         'an unknown round broke the run of misses, or '
+                         'counted as one')
+        self.assertEqual(self.round(watch, None), [],
+                         'unknown was taken for back online')
+        self.assertEqual(watch.state['B1']['offline'], True)
+
+    def test_an_unknown_round_does_not_count_as_a_miss(self):
+        watch = self.watch()
+        self.round(watch, False)
+        self.assertEqual(self.round(watch, None), [])
+        self.assertEqual(watch.state['B1']['misses'], 1)
+
+    def test_a_new_mark_starts_the_count_again_silently(self):
+        watch = self.watch()
+        self.now[0] += 60
+        watch.observe('L', 'Lamp', False, self.now[0], mark=1)
+        self.now[0] += 60
+        self.assertEqual(watch.observe('L', 'Lamp', False, self.now[0],
+                                       mark=1), 'Lamp is offline')
+        self.now[0] += 60
+        self.assertIsNone(watch.observe('L', 'Lamp', True, self.now[0],
+                                        mark=2),
+                          'a lamp turned on afresh was said to be back')
+        self.now[0] += 60
+        self.assertIsNone(watch.observe('L', 'Lamp', False, self.now[0],
+                                        mark=3))
+
     # -- the service's side ---------------------------------------------------
 
     def poller(self, answers):
+        import netwatch
         import service
         from speaker_lan import SpeakerError
 
@@ -4636,10 +4697,14 @@ class TestTheBeaconWatch(unittest.TestCase):
                     raise SpeakerError('timed out')
                 return {}
 
+        # Only the beacons: nothing else is watched in these.
+        for setting in ('watch_internet', 'watch_dns', 'watch_boxes',
+                        'watch_lights'):
+            xbmcaddon.SETTINGS[setting] = 'false'
         svc = service.GoveeService()
         svc._app = self.app_with_beacons()
-        poller = service.BeaconPoller(svc, transport=Transport())
-        poller.watch.clock = lambda: self.now[0]
+        poller = service.NetworkPoller(svc, watch=netwatch.NetworkWatch(
+            clock=lambda: self.now[0], transport=Transport()))
         return svc, poller, Transport
 
     def app_with_beacons(self):
@@ -4659,14 +4724,14 @@ class TestTheBeaconWatch(unittest.TestCase):
     def test_each_beacon_is_asked_on_its_own_port(self):
         svc, poller, transport = self.poller({})
         poller.poll()
-        self.assertEqual(transport.asked,
+        self.assertEqual(sorted(transport.asked),
                          [('10.0.0.60', 9000), ('10.0.0.61', 8766)])
 
     def test_the_alert_is_shown_from_the_service_loop_for_30_seconds(self):
         import addon_utils
 
         svc, poller, _ = self.poller({'10.0.0.61': False})
-        svc._beacons = poller
+        svc._network = poller
         shown = []
         addon_utils.force_notify = lambda message, heading=None, millis=4000, \
             icon=None: shown.append((message, millis))
@@ -4674,15 +4739,14 @@ class TestTheBeaconWatch(unittest.TestCase):
             self.now[0] += 60
             poller.poll()
         self.assertEqual(shown, [], 'shown from the thread, not the loop')
-        svc._check_beacons()
+        svc._check_network()
         self.assertEqual(shown, [('Beacon2 is offline', 30000)])
-        svc._check_beacons()
+        svc._check_network()
         self.assertEqual(len(shown), 1, 'shown twice')
 
     def test_a_satellite_watches_no_beacons(self):
         svc, poller, transport = self.poller({'10.0.0.61': False})
         xbmcaddon.SETTINGS['satellite_mode'] = 'true'
-        self.assertEqual(poller.beacons(), [])
         poller.poll()
         self.assertEqual(transport.asked, [])
 
@@ -4692,14 +4756,924 @@ class TestTheBeaconWatch(unittest.TestCase):
         poller.poll()
         self.assertEqual(transport.asked, [])
 
+    def test_the_whole_watch_can_be_switched_off(self):
+        svc, poller, transport = self.poller({'10.0.0.61': False})
+        xbmcaddon.SETTINGS['network_watch'] = 'false'
+        poller.poll()
+        self.assertEqual(transport.asked, [])
+
     def test_the_reminder_follows_its_setting(self):
         svc, poller, _ = self.poller({'10.0.0.61': False})
         xbmcaddon.SETTINGS['beacon_alert_repeat'] = '0'
         poller.poll()
-        self.assertEqual(poller.watch.repeat, 0)
+        self.assertEqual(poller.watch.watch.repeat, 0)
         xbmcaddon.SETTINGS['beacon_alert_repeat'] = '10'
         poller.poll()
-        self.assertEqual(poller.watch.repeat, 600)
+        self.assertEqual(poller.watch.watch.repeat, 600)
+
+
+class LampDriver(object):
+    """A LAN light driver that does as it is told, and reads back whatever
+    the test says each lamp is doing (None: it did not answer)."""
+
+    DRIVER_ID = 'lamps'
+    DRIVER_LABEL = 'Lamps'
+
+    def __init__(self, caps=(CAP_POWER, CAP_STATE), transport=None):
+        self.caps = set(caps)
+        self.reading = {}
+        self.turned = []
+        self.transport = transport
+
+    def capabilities(self, device):
+        return set(self.caps)
+
+    @staticmethod
+    def commands(device):
+        return []
+
+    def turn(self, device, on):
+        self.turned.append((device.device_id, on))
+
+    def get_state(self, device):
+        return self.reading.get(device.device_id)
+
+    def get_states(self, devices, timeout=3.0):
+        return dict((d.device_id, self.reading.get(d.device_id))
+                    for d in devices)
+
+    def locate(self, devices, timeout=3.0):
+        return {}
+
+    def pick_transport(self, device):
+        return self.transport
+
+
+def local_stamp(hour, minute, day=14):
+    """A time.time() for a clock time on 14 December 2026, here."""
+    return time.mktime((2026, 12, day, hour, minute, 0, 0, 0, -1))
+
+
+class TestTheNetworkWatch(unittest.TestCase):
+    """Aryez: "Make it like a whole home network monitoring system." The
+    beacon alerts grown into a watch of the router, the internet, DNS, the
+    NAS, the TV boxes, the beacons, other devices -- and the lights Paragon
+    Home last turned on -- inside out, as Paragon Transit watches it."""
+
+    def setUp(self):
+        clean_profile()
+        xbmcaddon.reset()
+        xbmcgui.reset()
+        for name in ('addon_utils', 'paragon_home', 'netwatch', 'service',
+                     'remote', 'beaconwatch', 'gui', 'default'):
+            if name in sys.modules:
+                del sys.modules[name]
+        import netwatch
+
+        self.netwatch = netwatch
+        # What Kodi hands back for fields nobody touched.
+        xbmcaddon.SETTINGS.update({'router_address': '10.0.0.1',
+                                   'nas_name': 'NAS',
+                                   'nas_address': '10.0.0.39',
+                                   'watch_boxes': 'false'})
+        self.down = set()
+        self.asked = []
+        self.now = local_stamp(21, 0)
+        self.logged = []
+        import addon_utils
+        addon_utils.log = lambda message, level=None: self.logged.append(
+            message)
+
+    def tearDown(self):
+        clean_profile()
+
+    # -- helpers -------------------------------------------------------------
+
+    def measure(self, found):
+        """Every target answers in 3 ms, but those in self.down."""
+        self.asked.append(sorted(target.key for target in found))
+        return dict(
+            (target.key,
+             self.netwatch.answered(target.name, target.address,
+                                    why='did not answer')
+             if target.key in self.down
+             else self.netwatch.answered(target.name, target.address, ms=3.0))
+            for target in found)
+
+    def app(self, devices=None):
+        from paragon_home import ParagonHome
+
+        app = ParagonHome()
+        app._devices = list(devices or [])
+        return app
+
+    def watch(self):
+        return self.netwatch.NetworkWatch(clock=lambda: self.now,
+                                          measure_func=self.measure)
+
+    def rounds(self, watch, app, count=1):
+        said = []
+        for _ in range(count):
+            self.now += 60
+            said.extend(message for message, _why in watch.round(app))
+        return said
+
+    def entries(self):
+        status = self.netwatch.load_status()
+        return dict((entry['key'], entry) for entry in status['entries'])
+
+    # -- knocking (as Paragon Transit knocks) --------------------------------
+
+    def test_a_refused_knock_is_something_that_is_there(self):
+        import errno
+
+        def refuse(address, port, timeout):
+            raise socket.error(errno.ECONNREFUSED, 'refused')
+
+        self.netwatch._connect = refuse
+        found = self.netwatch.probe('NAS', '10.0.0.39', (445,))
+        self.assertTrue(found.up)
+        self.assertEqual(found.lost, 0)
+
+    def test_a_knock_that_times_out_is_down(self):
+        def silent(address, port, timeout):
+            raise socket.timeout('timed out')
+
+        self.netwatch._connect = silent
+        found = self.netwatch.probe('NAS', '10.0.0.39', (445, 80))
+        self.assertFalse(found.up)
+        self.assertEqual(found.why, 'did not answer')
+
+    # -- inside out ----------------------------------------------------------
+
+    def test_with_the_router_down_only_the_router_is_said(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['router', 'internet', 'dns', 'nas'])
+        said = self.rounds(watch, app, 2)
+        self.assertEqual(said, ['Router is offline'],
+                         'what is behind the router was said too')
+        entries = self.entries()
+        for key in ('internet', 'dns', 'nas'):
+            self.assertIsNone(entries[key]['up'], key)
+            self.assertEqual(entries[key]['behind'], 'the router is down')
+        self.down = set()
+        said = self.rounds(watch, app)
+        self.assertEqual(said, ['Router is back online: Total Downtime '
+                                '2 minutes'],
+                         'something never said to be down came back')
+
+    def test_behind_a_dead_router_nothing_is_counted_either(self):
+        """The NAS missed once before the router went: the router's outage
+        must not carry it on to "offline" with no real second miss."""
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.assertEqual(self.rounds(watch, app), [])
+        self.down = set(['router', 'nas'])
+        self.assertEqual(self.rounds(watch, app, 3), ['Router is offline'])
+        self.down = set()
+        self.assertEqual(self.rounds(watch, app),
+                         ['Router is back online: Total Downtime 3 minutes'])
+
+    def test_with_the_internet_down_dns_is_unknown_and_the_nas_still_asked(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['internet', 'dns', 'nas'])
+        said = self.rounds(watch, app, 2)
+        self.assertEqual(said, ['Internet is offline', 'NAS is offline'])
+        entries = self.entries()
+        self.assertIsNone(entries['dns']['up'])
+        self.assertEqual(entries['dns']['behind'], 'the internet is down')
+
+    def test_dns_alone(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['dns'])
+        self.assertEqual(self.rounds(watch, app, 2), ['DNS is offline'])
+
+    def test_a_box_with_no_address_and_no_answers_is_off_the_network(self):
+        app = self.app()
+        watch = self.watch()
+        xbmc.IP_ADDRESS = ''
+        try:
+            self.down = set(['router', 'internet', 'dns', 'nas'])
+            said = self.rounds(watch, app, 2)
+        finally:
+            xbmc.IP_ADDRESS = '192.168.1.50'
+        self.assertEqual(said, ["This box's network is offline"])
+        self.assertIsNone(self.entries()['router']['up'])
+
+    def test_an_address_kodi_cannot_report_is_not_an_outage(self):
+        """PR7-TV may not know its address; the router answering says the
+        box is on the network all the same."""
+        app = self.app()
+        watch = self.watch()
+        xbmc.IP_ADDRESS = ''
+        try:
+            said = self.rounds(watch, app, 2)
+        finally:
+            xbmc.IP_ADDRESS = '192.168.1.50'
+        self.assertEqual(said, [])
+        self.assertTrue(self.entries()['nas']['up'])
+
+    def test_a_blank_address_is_not_watched(self):
+        xbmcaddon.SETTINGS['router_address'] = ''
+        xbmcaddon.SETTINGS['nas_address'] = ''
+        app = self.app()
+        watch = self.watch()
+        self.rounds(watch, app)
+        self.assertNotIn('router', self.asked[-1])
+        self.assertNotIn('nas', self.asked[-1])
+
+    def test_internet_and_dns_have_their_own_switches(self):
+        xbmcaddon.SETTINGS['watch_internet'] = 'false'
+        xbmcaddon.SETTINGS['watch_dns'] = 'false'
+        self.rounds(self.watch(), self.app())
+        self.assertEqual(self.asked[-1], ['nas', 'router'])
+
+    def test_the_other_devices_are_watched_by_name(self):
+        xbmcaddon.SETTINGS.update({'device2_name': 'Printer',
+                                   'device2_address': '10.0.0.80',
+                                   'device3_address': '10.0.0.81'})
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['device:10.0.0.80', 'device:10.0.0.81'])
+        said = self.rounds(watch, app, 2)
+        self.assertEqual(said, ['Printer is offline', '10.0.0.81 is offline'])
+
+    def test_the_reminder_and_back_online_read_as_they_always_did(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        said = self.rounds(watch, app, 7)
+        self.assertEqual(said, [
+            'NAS is offline',
+            'NAS is still offline: Current Downtime 6 minutes'])
+        self.down = set()
+        self.assertEqual(self.rounds(watch, app),
+                         ['NAS is back online: Total Downtime 7 minutes'])
+
+    def test_why_is_logged_by_the_service_not_shown(self):
+        import addon_utils
+        import service
+
+        svc = service.GoveeService()
+        svc._app = self.app()
+        svc._network = service.NetworkPoller(svc, watch=self.watch())
+        shown = []
+        addon_utils.force_notify = lambda message, heading=None, \
+            millis=4000, icon=None: shown.append(message)
+        self.down = set(['nas'])
+        for _ in range(2):
+            self.now += 60
+            svc._network.poll()
+        svc._check_network()
+        self.assertEqual(shown, ['NAS is offline'])
+        self.assertIn('Network watch: NAS is offline (did not answer)',
+                      self.logged)
+
+    # -- the TV boxes, from Paragon Transit ----------------------------------
+
+    def transit(self, hosts, settings=None):
+        folder = os.path.join(PROFILE, 'transit')
+        os.makedirs(folder)
+        handle = io.open(os.path.join(folder, 'places.json'), 'w',
+                         encoding='utf-8')
+        try:
+            handle.write(json.dumps(hosts))
+        finally:
+            handle.close()
+        xbmcaddon.install('script.paragon.transit', settings or {},
+                          profile=folder)
+
+    def test_the_boxes_are_transits_less_this_one(self):
+        self.transit([
+            {'id': 'local', 'name': 'This box', 'base': 'special://home/'},
+            # Transit's own entry, even pointed at an address: this box.
+            {'id': 'LOCAL', 'name': 'Here', 'base': 'smb://10.0.0.50/Home/'},
+            {'id': 'office', 'name': 'Office',
+             'base': 'smb://kodi:secret@10.0.0.99/Home/addons/'},
+            {'id': 'me', 'name': 'Me', 'base': 'smb://192.168.1.50/Home/'},
+            {'id': 'den', 'name': 'Den', 'base': 'nfs://10.0.0.98:2049/x/'},
+            {'id': 'nowhere', 'name': 'Nowhere', 'base': '/storage/x/'},
+            'junk'])
+        self.assertEqual(self.netwatch.transit_boxes(),
+                         [('office', 'Office', '10.0.0.99'),
+                          ('den', 'Den', '10.0.0.98')])
+
+    def test_no_transit_no_boxes(self):
+        self.assertEqual(self.netwatch.transit_boxes(), [])
+
+    def test_a_box_is_asked_jsonrpc_ping_with_transits_port_and_login(self):
+        self.transit([{'id': 'office', 'name': 'Office',
+                       'base': 'smb://10.0.0.99/Home/'}],
+                     {'rpc_port': '8081', 'rpc_user': 'kodi',
+                      'rpc_password': 'hunter2'})
+        posted = []
+
+        def post(url, body, username='', password='', timeout=5):
+            posted.append((url, body['method'], username, password))
+            return '{"result": "pong"}'
+
+        self.netwatch._post = post
+        xbmcaddon.SETTINGS['watch_boxes'] = 'true'
+        found = self.netwatch.targets(self.app(), self.netwatch.read_settings())
+        box = [target for target in found if target.kind == 'box'][0]
+        self.assertEqual(box.key, 'box:office')
+        self.assertTrue(box.ask().up)
+        self.assertEqual(posted, [('http://10.0.0.99:8081/jsonrpc',
+                                   'JSONRPC.Ping', 'kodi', 'hunter2')])
+
+    def test_any_http_answer_is_a_box_that_is_up(self):
+        from compat import HTTPError, URLError
+
+        def refused(url, body, username='', password='', timeout=5):
+            raise HTTPError(url, 401, 'Unauthorized', {}, None)
+
+        self.netwatch._post = refused
+        self.assertTrue(self.netwatch.ping_box('Office', '10.0.0.99').up,
+                        'a wrong password read as a box that is off')
+
+        def gone(url, body, username='', password='', timeout=5):
+            raise URLError(socket.error(113, 'No route to host'))
+
+        self.netwatch._post = gone
+        found = self.netwatch.ping_box('Office', '10.0.0.99')
+        self.assertFalse(found.up)
+        self.assertIn('Allow remote control via HTTP', found.why)
+
+        def garbled(url, body, username='', password='', timeout=5):
+            from compat import HTTPException
+            raise HTTPException('bad status line')
+
+        self.netwatch._post = garbled
+        self.assertTrue(self.netwatch.ping_box('Office', '10.0.0.99').up,
+                        'a box that answered badly read as off')
+
+        def silent(url, body, username='', password='', timeout=5):
+            raise socket.timeout('timed out')
+
+        self.netwatch._post = silent
+        self.assertEqual(self.netwatch.ping_box('Office', '10.0.0.99').why,
+                         'did not answer')
+
+    def test_a_box_going_down_is_said_and_the_password_is_never_logged(self):
+        from compat import URLError
+
+        self.transit([{'id': 'office', 'name': 'Office',
+                       'base': 'smb://10.0.0.99/Home/'}],
+                     {'rpc_password': 'hunter2'})
+        # Only the box, asked for real through a network that refuses it.
+        xbmcaddon.SETTINGS.update({'watch_boxes': 'true', 'router_address': '',
+                                   'nas_address': '', 'watch_internet': 'false',
+                                   'watch_dns': 'false'})
+
+        def refused(url, body, username='', password='', timeout=5):
+            raise URLError(socket.error(111, 'Connection refused'))
+
+        self.netwatch._post = refused
+        app = self.app()
+        watch = self.netwatch.NetworkWatch(clock=lambda: self.now)
+        self.assertEqual(self.rounds(watch, app, 2), ['Office is offline'])
+        for line in self.logged:
+            self.assertNotIn('hunter2', line)
+        for name in os.listdir(os.path.join(PROFILE, 'network')):
+            handle = io.open(os.path.join(PROFILE, 'network', name),
+                             encoding='utf-8')
+            try:
+                self.assertNotIn('hunter2', handle.read(), name)
+            finally:
+                handle.close()
+
+    # -- history and a CSV a day ---------------------------------------------
+
+    def test_an_outage_is_kept_with_how_long_it_lasted(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.rounds(watch, app, 5)
+        self.down = set()
+        self.rounds(watch, app)
+        events = watch.history.events
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['end'] - events[0]['start'], 300)
+        lines = self.netwatch.history_lines(self.now)
+        self.assertEqual(len(lines), 1)
+        self.assertIn('NAS offline - 5 minutes', lines[0])
+
+    def test_one_missed_round_is_a_brief_drop(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.rounds(watch, app)
+        self.down = set()
+        self.rounds(watch, app)
+        self.assertIn('brief drop', self.netwatch.history_lines(self.now)[0])
+
+    def test_the_history_survives_a_restart_and_old_days_go(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.rounds(watch, app, 2)
+        self.down = set()
+        self.rounds(watch, app)
+        again = self.watch()
+        self.assertEqual(len(again.history.events), 1)
+        self.now += 15 * 86400
+        self.rounds(again, app)
+        self.assertEqual(again.history.events, [], 'kept past 14 days')
+
+    def test_a_csv_a_day(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.rounds(watch, app, 2)
+        folder = os.path.join(PROFILE, 'network')
+        name = time.strftime('network-%Y-%m-%d.csv',
+                             time.localtime(self.now))
+        handle = io.open(os.path.join(folder, name), encoding='utf-8')
+        try:
+            rows = handle.read().splitlines()
+        finally:
+            handle.close()
+        self.assertEqual(rows[0], 'time,target,kind,address,state,ms,why')
+        self.assertEqual(len([row for row in rows if ',NAS,' in row]), 2)
+        self.assertIn(',nas,10.0.0.39,down,,did not answer', rows[-1])
+        # An old day's file is cleared on the next write.
+        old = os.path.join(folder, 'network-2026-11-01.csv')
+        io.open(old, 'w').close()
+        self.rounds(watch, app)
+        self.assertFalse(os.path.exists(old))
+
+    # -- what the screens show -----------------------------------------------
+
+    def test_the_view_says_each_state_in_words(self):
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.rounds(watch, app, 3)
+        items = dict((item['name'], item)
+                     for item in self.netwatch.view(self.now)['items'])
+        self.assertEqual(items['NAS']['state'], 'down')
+        # Gone since the first missed check, two rounds ago.
+        self.assertEqual(items['NAS']['text'],
+                         'Offline for 2 minutes - did not answer')
+        self.assertEqual(items['Router']['text'], 'Online - 3 ms')
+        self.assertEqual(items['Router']['word'], 'Online')
+        self.down = set(['router', 'nas'])
+        self.rounds(watch, app)
+        items = dict((item['name'], item)
+                     for item in self.netwatch.view(self.now)['items'])
+        self.assertEqual(items['NAS']['text'], 'Unknown - the router is down')
+        self.assertEqual(items['Router']['text'],
+                         'Missed one check - did not answer')
+
+    def test_nothing_to_show_on_a_satellite_or_before_a_round(self):
+        self.assertIsNone(self.netwatch.view())
+        app = self.app()
+        self.rounds(self.watch(), app)
+        self.assertIsNotNone(self.netwatch.view())
+        self.assertIsNone(self.netwatch.view(satellite=True))
+        xbmcaddon.SETTINGS['network_watch'] = 'false'
+        self.rounds(self.watch(), app)
+        self.assertIsNone(self.netwatch.view(), 'switched off, still shown')
+
+    def test_the_web_remote_snapshot_carries_it(self):
+        import remote
+
+        app = self.app()
+        self.down = set(['nas'])
+        self.rounds(self.watch(), app, 2)
+        snap = remote.snapshot(app)
+        self.assertEqual(snap['network']['down'], 1)
+        xbmcaddon.SETTINGS['satellite_mode'] = 'true'
+        self.assertIsNone(remote.snapshot(app)['network'])
+
+    def test_the_kodi_menu_shows_it_and_its_history(self):
+        import gui
+
+        app = self.app()
+        watch = self.watch()
+        self.down = set(['nas'])
+        self.rounds(watch, app, 2)
+        self.down = set()
+        self.rounds(watch, app)
+        panel = gui.ControlPanel(app)
+        row, labels = menu_row(panel.main_menu, 'Network')
+        self.assertEqual(labels[row], 'Network...')
+        xbmcgui.SELECT_QUEUE.extend([row, -1])
+        panel.main_menu()
+        rows = xbmcgui.SELECT_CALLS[-1][1]
+        self.assertIn('NAS: Online - 3 ms', rows)
+        self.assertEqual(rows[-1], 'History (1)...')
+        xbmcgui.reset()
+        xbmcgui.SELECT_QUEUE.extend([row, len(rows) - 1, -1, -1])
+        panel.main_menu()
+        self.assertIn('NAS offline - 2 minutes',
+                      xbmcgui.SELECT_CALLS[2][1][0])
+        self.assertEqual(xbmcgui.SELECT_CALLS[2][0], 'Network history')
+
+    # -- lights and plugs that should be on ----------------------------------
+
+    def lamp_app(self, transport=None):
+        import hub as hub_mod
+
+        app = self.app([
+            Device('L1', name='Hall Lamp', driver='lamps', ip='10.0.0.5'),
+            Device('L2', name='Desk Lamp', driver='lamps', ip='10.0.0.6'),
+            Device('B1', name='Beacon1', driver='speaker', ip='10.0.0.60')])
+        self.driver = LampDriver(transport=transport)
+        app.controller = hub_mod.Hub(drivers=[self.driver],
+                                     on_power=app.note_power)
+        return app
+
+    def sweep(self, watch, app, **power):
+        """The service's ten-minute sweep: each lamp reads as given, or does
+        not answer (None)."""
+        self.driver.reading = dict(
+            (key, None if value is None else {'power': value})
+            for key, value in power.items())
+        self.now += 600
+        watch.take_reading(app.controller.get_states(app.enabled_devices),
+                           at=self.now)
+        return [message for message, _why in watch.round(app, self.now + 30)]
+
+    def test_who_turned_it_on_is_kept_and_survives_a_restart(self):
+        app = self.lamp_app()
+        with app.sent_by('Rising, Alpha'):
+            app.controller.turn(app.devices[0], True)
+        again = self.app()
+        record = again.power_log['L1']
+        self.assertEqual((record['power'], record['by']), ('on', 'Rising, Alpha'))
+
+    def test_a_command_that_failed_is_not_recorded(self):
+        app = self.lamp_app()
+
+        def refuse(device, on):
+            raise ControlError('no')
+
+        self.driver.turn = refuse
+        with self.assertRaises(ControlError):
+            app.controller.turn(app.devices[0], True)
+        self.assertEqual(app.power_log, {})
+
+    def test_the_outermost_named_sender_wins_and_the_phone_starts_afresh(self):
+        app = self.lamp_app()
+        with app.sent_by('the phone', generic=True):
+            with app.sent_by('Rising'):
+                with app.sent_by('Glow'):
+                    self.assertEqual(app.current_sender(), 'Rising')
+            self.assertEqual(app.current_sender(), 'the phone')
+        with app.sent_by('Rising'):
+            # The phone pressed inside Rising's pause.
+            with app.sent_by('the phone', generic=True, fresh=True):
+                self.assertEqual(app.current_sender(), 'the phone')
+            self.assertEqual(app.current_sender(), 'Rising')
+        self.assertEqual(app.current_sender(), 'Paragon Home')
+
+    def test_playback_inside_a_pause_is_not_the_sequence(self):
+        """The service handles playback from inside a sequence's pause; what
+        it switches then was switched by playback, not by the sequence."""
+        import service
+
+        app = self.lamp_app()
+        svc = service.GoveeService()
+        svc._app = app
+        svc.handle = lambda event: app.controller.turn(app.devices[0], True)
+        with app.sent_by('Rising'):
+            svc._pending = service.EVENT_PLAY
+            svc._tick()
+        self.assertEqual(app.power_log['L1']['by'], 'playback lighting')
+
+    def test_a_kodi_shortcut_says_so(self):
+        """RunScript(script.paragon.home,action=on) from a remote button or
+        a favourite."""
+        import default
+        import hub as hub_mod
+        import paragon_home
+
+        built = []
+        base = paragon_home.ParagonHome
+
+        class Here(base):
+            def __init__(self):
+                base.__init__(self)
+                self._devices = [Device('L1', name='Hall Lamp',
+                                        driver='lamps', ip='10.0.0.5')]
+                self.controller = hub_mod.Hub(drivers=[LampDriver()],
+                                              on_power=self.note_power)
+                built.append(self)
+
+        paragon_home.ParagonHome = Here
+        saved = sys.argv
+        sys.argv = ['default.py', 'action=on']
+        try:
+            default.main()
+        finally:
+            sys.argv = saved
+            paragon_home.ParagonHome = base
+        self.assertTrue(built, self.logged)
+        self.assertEqual(built[0].power_log['L1']['by'], 'a Kodi shortcut')
+
+    def test_a_dial_button_and_a_phrase_say_so_and_a_sequence_its_name(self):
+        import sequences as sequence_lib
+        import speeddial as dial_lib
+        import voice as voice_lib
+
+        app = self.lamp_app()
+        on = {'kind': 'power', 'driver': 'lamps', 'target': 'L1',
+              'action': 'on'}
+        app._dial = dial_lib.normalise([
+            {'step': dict(on)},
+            {'step': {'kind': 'sequence', 'target': 'Evening'}}])
+        app._sequences = sequence_lib.normalise_all([
+            sequence_lib.make_sequence('Evening', [dict(on)])])
+        app.run_dial_slot(1, announce=False)
+        self.assertEqual(app.power_log['L1']['by'], 'the speed dial')
+        app.run_dial_slot(2, announce=False)
+        self.assertEqual(app.power_log['L1']['by'], 'Evening')
+        app._phrases = voice_lib.normalise_book(
+            [{'phrases': ['lamp on'], 'step': dict(on)}])
+        app.run_phrase('lamp on', announce=False)
+        self.assertEqual(app.power_log['L1']['by'], 'a phrase')
+
+    def test_a_scene_names_itself(self):
+        app = self.lamp_app()
+        self.driver.caps.add(CAP_BRIGHTNESS)
+        app.apply_scene({'name': 'Movie Night', 'power': 'on',
+                         'targets': ['L1']}, announce=False)
+        self.assertEqual(app.power_log['L1']['by'], 'Movie Night')
+
+    def test_a_scheduled_run_says_todays_rerack(self):
+        app = self.lamp_app()
+        moment = datetime.datetime(2026, 12, 14, 5, 0)
+        self.assertEqual(app.scheduled_label('Rising', moment, 'Alpha'),
+                         'Rising, Alpha')
+        self.assertEqual(app.scheduled_label('Rising Alpha', moment, 'Alpha'),
+                         'Rising Alpha', 'said the preset twice')
+        app._reracks = [{'name': 'Omega', 'phases': []}]
+        app._week = ['Omega'] * 7
+        app._week_follows_tv = False
+        self.assertEqual(app.scheduled_label('Rising', moment),
+                         'Rising, Omega')
+
+    def test_the_phone_is_the_phone(self):
+        import remote
+
+        app = self.lamp_app()
+        server = remote.RemoteServer(gate=remote.Gate('123456', 'token'))
+        server.commands.submit('on', {'target': 'Hall Lamp'})
+        server.pump(app)
+        self.assertEqual(app.power_log['L1']['by'], 'the phone')
+
+    def test_off_twice_is_said_with_who_turned_it_on_and_when(self):
+        app = self.lamp_app()
+        self.now = local_stamp(21, 12)
+        with app.sent_by('the phone'):
+            app.note_power(app.devices[0], True, now=self.now)
+        watch = self.watch()
+        self.assertEqual(self.sweep(watch, app, L1='off'), [],
+                         'one reading was enough')
+        self.assertEqual(self.sweep(watch, app, L1='off'), [
+            'Hall Lamp should be on but is off (turned on by the phone, '
+            '9:12 pm)'])
+        self.assertEqual(self.sweep(watch, app, L1='off'), [
+            'Hall Lamp is still off: Current Downtime 20 minutes'])
+        self.assertEqual(self.sweep(watch, app, L1='on'), [
+            'Hall Lamp is on again: Total Downtime 30 minutes'])
+        self.assertIn('Hall Lamp not on - 30 minutes - is off (turned on by '
+                      'the phone, 9:12 pm)',
+                      self.netwatch.history_lines(self.now + 60)[0])
+
+    def test_not_answering_is_said_as_not_answering(self):
+        app = self.lamp_app()
+        with app.sent_by('Rising, Alpha'):
+            app.note_power(app.devices[0], True, now=local_stamp(5, 0))
+        watch = self.watch()
+        self.sweep(watch, app, L1=None)
+        self.assertEqual(self.sweep(watch, app, L1=None), [
+            "Hall Lamp should be on but isn't answering (turned on by "
+            "Rising, Alpha, 5:00 am)"])
+
+    def test_a_light_last_turned_off_is_not_watched(self):
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        app.note_power(app.devices[0], False, now=local_stamp(19, 0))
+        watch = self.watch()
+        said = self.sweep(watch, app, L1=None) + self.sweep(watch, app,
+                                                             L1='on')
+        self.assertEqual(said, [])
+        self.assertNotIn('light:L1', self.entries())
+
+    def test_a_reading_from_before_the_command_counts_for_nothing(self):
+        app = self.lamp_app()
+        watch = self.watch()
+        self.sweep(watch, app, L1='off')
+        app.note_power(app.devices[0], True, now=self.now + 60)
+        self.now += 600
+        watch.round(app, self.now)
+        self.assertIsNone(self.entries()['light:L1']['up'])
+        self.assertEqual(self.sweep(watch, app, L1='off'), [],
+                         'the stale reading was counted as a miss')
+
+    def test_with_the_router_down_a_light_is_unknown(self):
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        watch = self.watch()
+        self.down = set(['router'])
+        said = self.sweep(watch, app, L1='off') + self.sweep(watch, app,
+                                                              L1='off')
+        self.assertEqual(said, ['Router is offline'])
+        self.assertEqual(self.entries()['light:L1']['behind'],
+                         'the router is down')
+
+    def test_turned_on_again_starts_again(self):
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        watch = self.watch()
+        self.sweep(watch, app, L1='off')
+        app.note_power(app.devices[0], True, now=self.now + 60)
+        self.assertEqual(self.sweep(watch, app, L1='off'), [],
+                         'the old miss counted against the new command')
+
+    def test_only_the_new_reading_is_judged(self):
+        """The rounds come every minute and the sweep every ten: one sweep
+        is one check, however many rounds see it."""
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        watch = self.watch()
+        self.sweep(watch, app, L1='off')
+        said = []
+        for _ in range(5):
+            self.now += 60
+            said.extend(watch.round(app, self.now))
+        self.assertEqual(said, [])
+
+    def test_a_cloud_light_or_a_beacon_is_never_watched(self):
+        from devices import TRANSPORT_CLOUD
+
+        app = self.lamp_app(transport=TRANSPORT_CLOUD)
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        self.assertEqual(self.netwatch.watched_lights(app), [])
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        app.note_power(app.devices[2], True, now=local_stamp(18, 0))
+        self.assertEqual([device.device_id for device, _r
+                          in self.netwatch.watched_lights(app)], ['L1'])
+
+    def test_a_blind_is_never_watched(self):
+        """A Tuya shade has power -- open and close live there -- and is
+        LAN-read, but "should be on" means nothing for it."""
+        app = self.lamp_app()
+        self.driver.caps.add(CAP_POSITION)
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        self.assertEqual(self.netwatch.watched_lights(app), [])
+
+    def test_one_missed_light_reading_is_not_history(self):
+        """A Wi-Fi bulb misses a reply now and then. Only a light that was
+        said goes into the history."""
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        watch = self.watch()
+        self.sweep(watch, app, L1=None)
+        self.sweep(watch, app, L1='on')
+        self.assertEqual(watch.history.events, [])
+
+    def test_a_check_that_fails_or_hangs_did_not_answer(self):
+        """One check going wrong must not take the round with it."""
+        never = threading.Event()
+
+        def broken():
+            raise RuntimeError('boom')
+
+        def hangs():
+            never.wait(5)
+
+        found = [
+            self.netwatch.Target('a', 'A', 'device', '10.0.0.2', broken),
+            self.netwatch.Target('b', 'B', 'device', '10.0.0.3', hangs),
+            self.netwatch.Target('c', 'C', 'device', '10.0.0.4',
+                                 lambda: self.netwatch.answered('C', '', 2.0))]
+        try:
+            results = self.netwatch.measure(found, limit=0.2)
+        finally:
+            never.set()
+        self.assertEqual(
+            [(key, results[key].up, results[key].why) for key in 'abc'],
+            [('a', False, 'checking it failed: boom'),
+             ('b', False, 'no answer in time'), ('c', True, '')])
+
+    def test_dns_says_whose_dns_failed(self):
+        """As Transit says it: a router whose DNS used to answer and has
+        stopped, while 1.1.1.1 still answers, is the router's DNS."""
+        answers = {'10.0.0.1': 0, '1.1.1.1': 0}
+
+        def query(server, name, timeout):
+            if answers[server] is None:
+                raise socket.timeout('timed out')
+            return answers[server]
+
+        self.netwatch._dns_query = query
+        self.netwatch._resolve = lambda name: None
+        self.assertTrue(self.netwatch.probe_dns(router='10.0.0.1').up)
+        answers['10.0.0.1'] = None
+        found = self.netwatch.probe_dns(router='10.0.0.1')
+        self.assertFalse(found.up)
+        self.assertTrue(found.why.startswith(
+            "the router's DNS is not answering (1.1.1.1 is)"), found.why)
+
+    def test_a_satellite_writes_that_it_is_not_watching_once(self):
+        app = self.app()
+        watch = self.watch()
+        xbmcaddon.SETTINGS['satellite_mode'] = 'true'
+        writes = []
+        watch.write_status = lambda now, conditions, why='': writes.append(
+            why)
+        self.rounds(watch, app, 3)
+        self.assertEqual(writes, ['satellite'])
+
+    def test_lights_have_their_own_switch(self):
+        xbmcaddon.SETTINGS['watch_lights'] = 'false'
+        app = self.lamp_app()
+        app.note_power(app.devices[0], True, now=local_stamp(18, 0))
+        watch = self.watch()
+        self.assertEqual(self.sweep(watch, app, L1='off') +
+                         self.sweep(watch, app, L1='off'), [])
+
+    def test_a_whole_plug_switches_its_outlets_in_the_record(self):
+        from tuya_driver import TuyaDriver
+
+        app = self.app([
+            Device('P', name='Strip', driver='tuya', native_id='abc',
+                   driver_data={'dp': 'all', 'members': ['1', '2']}),
+            Device('P1', name='Strip 1', driver='tuya', native_id='abc',
+                   driver_data={'dp': '1'}),
+            Device('P2', name='Strip 2', driver='tuya', native_id='abc',
+                   driver_data={'dp': '2'}),
+            Device('Q1', name='Other 1', driver='tuya', native_id='xyz',
+                   driver_data={'dp': '1'})])
+        self.assertTrue(TuyaDriver.is_master(app.devices[0]))
+        app.note_power(app.devices[0], True)
+        self.assertEqual(sorted(app.power_log), ['P', 'P1', 'P2'])
+
+    def test_a_satellite_hands_its_commands_to_the_master(self):
+        import remote
+
+        xbmcaddon.SETTINGS.update({'satellite_mode': 'true',
+                                   'master_ip': '10.0.0.10'})
+        app = self.lamp_app()
+        app.FORWARD_GATHER_SECONDS = 0
+        sent = []
+        remote.send_power_notes = lambda master, notes: sent.append(
+            (master, notes))
+        with app.sent_by('the phone'):
+            app.controller.turn(app.devices[0], False)
+        for _ in range(100):
+            if sent:
+                break
+            time.sleep(0.01)
+        self.assertEqual(sent, [('10.0.0.10', [
+            {'target': 'L1', 'power': 'off', 'by': 'the phone'}])])
+
+    def test_the_master_takes_a_satellites_note(self):
+        import remote
+
+        app = self.lamp_app()
+        answer = remote.perform(app, 'power_note', {'notes': [
+            {'target': 'L1', 'power': 'off', 'by': 'the phone'},
+            {'target': 'NOPE', 'power': 'off'}, 'junk']})
+        self.assertEqual(answer, {'ok': True, 'message': 'Noted 1'})
+        self.assertEqual(app.power_log['L1']['power'], 'off')
+        self.assertIsNone(remote.describe_job('power_note', {}),
+                          'a note per light would bury the log')
+
+    def test_a_note_reaches_the_master_with_the_token_and_no_pin(self):
+        import remote
+
+        asked = []
+
+        class Answer(object):
+            @staticmethod
+            def getcode():
+                return 200
+
+            @staticmethod
+            def close():
+                pass
+
+        def opener(request, timeout=None):
+            asked.append((request.get_full_url(),
+                          request.get_header(remote.TOKEN_HEADER.capitalize()),
+                          json.loads(request.data.decode('utf-8'))))
+            return Answer()
+
+        token = remote.ensure_token()
+        remote.send_power_notes('10.0.0.10', [{'target': 'L1'}], port=8778,
+                                opener=opener)
+        self.assertEqual(asked, [(
+            'http://10.0.0.10:8778/api/action', token,
+            {'action': 'power_note', 'notes': [{'target': 'L1'}]})])
 
 
 class TestTheDoorWatch(unittest.TestCase):
@@ -14892,7 +15866,12 @@ class TestLightsThatMoved(unittest.TestCase):
         self.assertEqual(len(calls), 1, 'checked again before it was due')
         svc._check_addresses(now=1000.0 + service.ADDRESS_CHECK_SECONDS)
         self.assertEqual(len(calls), 2)
-        self.assertIsNone(calls[-1], 'no remote, and something was handed')
+        # No remote: the sweep still goes to the network watch, which judges
+        # the lights that should be on by it.
+        handed = []
+        svc._network.take_reading = handed.append
+        calls[-1]({'L1': {'power': 'on'}})
+        self.assertEqual(handed, [{'L1': {'power': 'on'}}])
 
     def test_the_service_hands_the_sweep_to_the_web_remote(self):
         """The phone shows what the sweep heard: a lamp switched at the wall
@@ -19698,7 +20677,7 @@ class TestWebRemote(unittest.TestCase):
     # perfectly on a fresh browser was a black rectangle on the one it was
     # actually for, because showTab only touched the snapshot when the stored
     # tab was 'dial' or 'tv'.
-    REMEMBERED_TABS = (None, 'home', 'dial', 'beacons', 'tv')
+    REMEMBERED_TABS = (None, 'home', 'dial', 'beacons', 'network', 'tv')
 
     def test_the_page_script_actually_runs_in_a_browser(self):
         """The question reading the served HTML cannot answer.
@@ -19751,6 +20730,126 @@ class TestWebRemote(unittest.TestCase):
                 proc.returncode, 0,
                 'the page does not run with %r remembered:\n%s'
                 % (tab or 'nothing', said[:900]))
+
+    def test_the_network_tab_draws_and_is_remembered(self):
+        """Run in the stub browser: with a round to show, the Network tab is
+        there, counts what is down, lists each thing and the history, and a
+        browser that remembers the tab opens on it. With none -- a satellite,
+        or the watch off -- the remembered tab falls back to Home rather than
+        leaving every panel hidden."""
+        import subprocess
+        import tempfile
+
+        node = shutil.which('node')
+        if node is None:
+            self.skipTest('node is not installed, so the page cannot be run')
+        here = os.path.dirname(os.path.abspath(__file__))
+        handle = io.open(os.path.join(here, 'js', 'browser.js'),
+                         encoding='utf-8')
+        try:
+            browser = handle.read()
+        finally:
+            handle.close()
+
+        client = self.signed_in()
+        snapshot = client.state()['data']
+        page = client.call('GET', '/', guard=False)['body'].decode('utf-8')
+        script = page[page.index('<script>') + len('<script>'):
+                      page.rindex('</script>')]
+        network = {
+            'checked': 'Checked at 9:12 pm', 'down': 1,
+            'items': [
+                {'name': 'Router', 'kind': 'router', 'address': '10.0.0.1',
+                 'state': 'up', 'word': 'Online', 'text': 'Online - 3 ms',
+                 'ms': 3},
+                {'name': 'NAS', 'kind': 'nas', 'address': '10.0.0.39',
+                 'state': 'down', 'word': 'Offline',
+                 'text': 'Offline for 6 minutes - did not answer',
+                 'ms': None},
+                {'name': 'Hall Lamp', 'kind': 'light', 'address': '',
+                 'state': 'down', 'word': 'Not on',
+                 'text': 'Should be on but is off - for 20 minutes '
+                         '(turned on by the phone, 9:12 pm)', 'ms': None}],
+            'history': ['Today 21:01 - now  NAS offline - ongoing']}
+
+        def draw(net, remembered):
+            seed = (
+                "global.localStorage.setItem('paragon.tab', %s);\n"
+                "var SNAPSHOT = %s;\n"
+                "global.fetch = function (path) {\n"
+                "  var body = path.indexOf('/api/state') >= 0 ? SNAPSHOT : {ok: true};\n"
+                "  return Promise.resolve({status: 200, ok: true,\n"
+                "    json: function () { return Promise.resolve(body); }});\n"
+                "};\n" % (json.dumps(remembered),
+                           json.dumps(dict(snapshot, network=net))))
+            tail = (
+                "\nfunction settle(n) { return n ? new Promise(function (r) {\n"
+                "  setImmediate(r); }).then(function () { return settle(n - 1); })\n"
+                "  : Promise.resolve(); }\n"
+                "settle(4).then(function () {\n"
+                "  var g = function (id) { return document.getElementById(id); };\n"
+                "  console.log(JSON.stringify({\n"
+                "    tab: !g('networkTab').hidden,\n"
+                "    label: g('networkTab').textContent,\n"
+                "    bar: !g('tabs').hidden,\n"
+                "    panel: !g('networkPanel').hidden,\n"
+                "    home: !g('homePanel').hidden,\n"
+                "    checked: g('netChecked').textContent,\n"
+                "    rows: g('netList').children.map(function (row) {\n"
+                "      return [row.className, row.children[0].children[0].textContent,\n"
+                "              row.children[0].children[1].textContent,\n"
+                "              row.children[1].textContent]; }),\n"
+                "    history: g('netHistory').children.map(function (line) {\n"
+                "      return line.textContent; }),\n"
+                "    none: !g('netNoHistory').hidden,\n"
+                "    stored: localStorage.getItem('paragon.tab')\n"
+                "  }));\n"
+                "});\n")
+            folder = tempfile.mkdtemp()
+            try:
+                path = os.path.join(folder, 'run.js')
+                out = io.open(path, 'w', encoding='utf-8')
+                try:
+                    out.write(browser + '\n' + seed + '\n' + script + tail)
+                finally:
+                    out.close()
+                proc = subprocess.Popen([node, path], stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT)
+                said = proc.communicate()[0].decode('utf-8', 'replace')
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+            self.assertEqual(proc.returncode, 0, said[:900])
+            return json.loads(said.strip().splitlines()[-1])
+
+        drawn = draw(network, 'network')
+        self.assertTrue(drawn['tab'], 'no Network tab with a round to show')
+        self.assertTrue(drawn['bar'])
+        self.assertEqual(drawn['label'], 'Network (1)')
+        self.assertTrue(drawn['panel'], 'the remembered tab did not open')
+        self.assertFalse(drawn['home'])
+        self.assertEqual(drawn['checked'], 'Checked at 9:12 pm')
+        # A real browser empties a list on textContent = ''; the stub keeps
+        # the earlier draws ahead of the last, which is the page now.
+        self.assertEqual(drawn['rows'][-3:], [
+            ['card netrow up', 'Router', 'Online', 'Online - 3 ms'],
+            ['card netrow down', 'NAS', 'Offline',
+             'Offline for 6 minutes - did not answer'],
+            ['card netrow down', 'Hall Lamp', 'Not on',
+             'Should be on but is off - for 20 minutes (turned on by the '
+             'phone, 9:12 pm)']])
+        self.assertEqual(drawn['history'][-1:],
+                         ['Today 21:01 - now  NAS offline - ongoing'])
+        self.assertFalse(drawn['none'])
+
+        quiet = draw(dict(network, down=0, history=[]), 'home')
+        self.assertEqual(quiet['label'], 'Network')
+        self.assertFalse(quiet['panel'])
+        self.assertTrue(quiet['none'], 'an empty history said nothing')
+
+        gone = draw(None, 'network')
+        self.assertFalse(gone['tab'], 'a tab with nothing behind it')
+        self.assertFalse(gone['panel'])
+        self.assertTrue(gone['home'], 'remembered Network left the page blank')
 
     def test_no_javascript_string_runs_off_the_end_of_its_line(self):
         """The page is a plain Python string, so a backslash-n in it is a real

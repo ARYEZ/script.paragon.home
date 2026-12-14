@@ -13,8 +13,10 @@ one of these. Nothing here draws UI, so the same object serves a dialog-driven
 menu and a silent playback callback.
 """
 
+import contextlib
 import datetime
 import os
+import threading
 import time
 
 import addon_utils as utils
@@ -80,6 +82,7 @@ class ParagonHome(object):
         settings['allow_unlock'] = utils.get_bool('allow_unlock', False)
         settings['confirm_unlock'] = utils.get_bool('confirm_unlock', False)
         settings['on_moved'] = self.devices_moved
+        settings['on_power'] = self.note_power
         self.controller = build_hub(settings)
         self._devices = None
         self._scenes = None
@@ -104,6 +107,13 @@ class ParagonHome(object):
         # How many known lights failed to answer the last refresh, so the
         # control panel can say so rather than silently showing a short list.
         self.last_refresh_missing = 0
+        # Who is sending commands right now -- see sent_by.
+        self._senders = []
+        # A satellite's power commands on their way to the master -- see
+        # _forward_power.
+        self._outbox = []
+        self._outbox_lock = threading.Lock()
+        self._forwarding = False
 
     # -- settings ----------------------------------------------------------
 
@@ -505,6 +515,172 @@ class ParagonHome(object):
         return [device for device in watched
                 if device.ip != before[device.device_id]]
 
+    # -- who switched what, last -------------------------------------------
+    #
+    # The network watch says when a light Paragon Home last turned on is not
+    # on (netwatch.py). For that it needs, per device, the last power command
+    # this house sent it, when, and what sent it -- "Rising, Alpha" from the
+    # schedule, a scene, the phone -- and it needs it after a restart, so it
+    # is a file. Written by whichever interpreter sent the command: the
+    # service (schedule, phone, playback) and the menus alike.
+
+    POWER_FILE = 'power_log.json'
+
+    # Devices to remember. A house has a few dozen; this only stops a year of
+    # renamed and forgotten devices growing the file without end.
+    MAX_POWER_RECORDS = 300
+
+    # How long a satellite waits to gather its commands before handing them
+    # to the master in one request ("everything off" is twenty-five).
+    FORWARD_GATHER_SECONDS = 0.5
+
+    @contextlib.contextmanager
+    def sent_by(self, label, generic=False, fresh=False):
+        """Say who is sending the commands made inside this block.
+
+        Nested blocks name the same commands more and more closely, and the
+        outermost *named* one wins: the phone running Rising, which applies
+        the scene Glow, turned the lamp on as Rising -- that is the thing a
+        person recognises. A `generic` label ("the phone", "the Kodi menu")
+        only counts when nothing named is inside it.
+
+        `fresh` starts again rather than nesting, for work that is started
+        from inside another's pause: the phone pressed during Rising's hour
+        of waiting is the phone, not Rising.
+        """
+        saved = self._senders
+        if fresh:
+            self._senders = []
+        self._senders.append((label or '', bool(generic)))
+        try:
+            yield
+        finally:
+            if fresh:
+                self._senders = saved
+            else:
+                self._senders.pop()
+
+    def current_sender(self):
+        """Who sent the command being made now. See sent_by."""
+        for label, generic in self._senders:
+            if label and not generic:
+                return label
+        for label, _generic in reversed(self._senders):
+            if label:
+                return label
+        return utils.ADDON_NAME
+
+    def scheduled_label(self, name, moment, rerack=None):
+        """How a scheduled run is named on what it switches: the sequence,
+        and today's rerack -- "Rising, Alpha". `rerack` is the one running
+        it, for a phase; for a sequence's own time it is today's rerack, or
+        failing that Paragon TV's preset for today. Not said twice for a
+        family's version, which carries it in its name: "Rising Alpha"."""
+        if rerack is None:
+            try:
+                found = self.todays_rerack(moment)
+                rerack = found['name'] if found else ''
+                if not rerack:
+                    import paragon_tv
+
+                    if paragon_tv.enabled():
+                        rerack = paragon_tv.todays_preset(moment)
+            except Exception as exc:
+                utils.debug('No rerack for the label: %s' % exc)
+                rerack = ''
+        if rerack and not name.lower().endswith(rerack.lower()):
+            return '%s, %s' % (name, rerack)
+        return name
+
+    @property
+    def power_log(self):
+        """{device id: {power, at, by, name}}, read fresh: the menus and the
+        service both write it."""
+        raw = utils.read_json(self.POWER_FILE, default={})
+        return raw if isinstance(raw, dict) else {}
+
+    def covered_by(self, device):
+        """The other entries one power command reaches: a whole-plug entry
+        switches every outlet of its plug."""
+        driver = self.controller.driver_for(device)
+        is_master = getattr(driver, 'is_master', None)
+        native_id = getattr(driver, 'native_id', None)
+        if is_master is None or native_id is None:
+            return []
+        try:
+            if not is_master(device):
+                return []
+            plug = native_id(device)
+            return [other.device_id for other in self.devices
+                    if other.device_id != device.device_id
+                    and getattr(other, 'driver', None) == device.driver
+                    and native_id(other) == plug]
+        except Exception:
+            return []
+
+    def note_power(self, device, on, now=None, by=None):
+        """Write down that `device` accepted a power command. The Hub calls
+        this after every turn() that went through -- see hub.py."""
+        record = {'power': 'on' if on else 'off',
+                  'at': time.time() if now is None else now,
+                  'by': by or self.current_sender(),
+                  'name': device.name}
+        log = self.power_log
+        for device_id in [device.device_id] + self.covered_by(device):
+            log[device_id] = dict(record)
+        if len(log) > self.MAX_POWER_RECORDS:
+            log = dict(sorted(log.items(),
+                              key=lambda pair: (pair[1] or {}).get('at') or 0,
+                              reverse=True)[:self.MAX_POWER_RECORDS])
+        utils.write_json(self.POWER_FILE, log)
+        if self.satellite_mode and by is None:
+            self._forward_power(device, on, record['by'])
+        return record
+
+    def take_power_note(self, device_id, power, by, now=None):
+        """A satellite switched one of the house's devices: the master's
+        record says so, or the master would take a lamp the bedroom box
+        switched off for a lamp that should be on. Timed by this box's
+        clock, not the satellite's. Returns the record, or None."""
+        device = self.device_by_id(device_id)
+        if device is None or power not in ('on', 'off'):
+            return None
+        return self.note_power(device, power == 'on', now=now,
+                               by=(by or 'a satellite box'))
+
+    def _forward_power(self, device, on, by):
+        """Hand a satellite's power command to the master, on a thread of
+        its own: the command is done, and a master that is off must not hold
+        up the next one. Gathered for a moment, so "everything off" is one
+        request rather than twenty-five."""
+        with self._outbox_lock:
+            self._outbox.append({'target': device.device_id,
+                                 'power': 'on' if on else 'off',
+                                 'by': by})
+            if self._forwarding:
+                return
+            self._forwarding = True
+        worker = threading.Thread(target=self._send_outbox,
+                                  name='power notes')
+        worker.daemon = True
+        worker.start()
+
+    def _send_outbox(self):
+        time.sleep(self.FORWARD_GATHER_SECONDS)
+        while True:
+            with self._outbox_lock:
+                notes, self._outbox = self._outbox, []
+                if not notes:
+                    self._forwarding = False
+                    return
+            try:
+                import remote as remote_lib
+
+                remote_lib.send_power_notes(self.master_ip, notes)
+            except Exception as exc:
+                utils.log('Could not tell the master what was switched: %s'
+                          % exc)
+
     # -- colour palette ----------------------------------------------------
 
     @property
@@ -804,9 +980,10 @@ class ParagonHome(object):
             assignment = scene_lib.deal_assignment(
                 len(scene['colors']), [d.device_id for d in targets])
 
-        applied, errors = scene_lib.apply_scene(
-            self.controller, scene, self.devices, log_func=utils.log,
-            assignment=assignment)
+        with self.sent_by(scene.get('name') or 'a scene'):
+            applied, errors = scene_lib.apply_scene(
+                self.controller, scene, self.devices, log_func=utils.log,
+                assignment=assignment)
 
         if applied and assignment and int(scene.get('cycle') or 0) > 0:
             self.start_cycle(scene, assignment)
@@ -920,12 +1097,17 @@ class ParagonHome(object):
         return True
 
     def run_sequence(self, sequence, announce=True, sleep_func=None,
-                   on_step=None, start=0, defer=False):
+                   on_step=None, start=0, defer=False, label=None):
         """Run a sequence and report the outcome. Returns True if any step ran.
 
         With `defer`, a long pause is written down and the sequence stops there
         rather than sleeping through it -- see defer_sequence. The caller does
         not have to do anything about that: run_due_resumes carries it on.
+
+        `label` is who the lights it switches are said to have been switched
+        by (see sent_by): the sequence's own name unless the caller knows
+        better -- "Rising, Alpha" from the schedule, "the speed dial" for a
+        button that is not a sequence of its own.
         """
         name = sequence.get('name')
         waited = []
@@ -973,11 +1155,12 @@ class ParagonHome(object):
                 return on_step(index, step)
             return None
 
-        done, errors = sequence_lib.run(self, flat, log_func=utils.log,
-                                      sleep_func=sleep_func, on_step=_carry_on,
-                                      start=start,
-                                      defer=_defer if defer else None,
-                                      states=states, on_outcome=_outcome)
+        with self.sent_by(label or name):
+            done, errors = sequence_lib.run(
+                self, flat, log_func=utils.log, sleep_func=sleep_func,
+                on_step=_carry_on, start=start,
+                defer=_defer if defer else None, states=states,
+                on_outcome=_outcome)
         skipped = [entry for entry in outcomes
                    if entry['outcome'] == sequence_lib.SKIPPED]
         not_today = [entry for entry in outcomes
@@ -1215,10 +1398,15 @@ class ParagonHome(object):
         if not dial_lib.is_filled(slot):
             return False
 
+        sequence = self.sequence_for_step(slot.get('step'),
+                                          self.dial_label(slot))
+        # A slot that is a sequence of its own switches things as that
+        # sequence; a lone step is the button.
+        own = self.sequence_by_name(sequence.get('name')) is sequence
         return self.run_sequence(
-            self.sequence_for_step(slot.get('step'), self.dial_label(slot)),
-            announce=announce, sleep_func=sleep_func, on_step=on_step,
-            defer=True)
+            sequence, announce=announce, sleep_func=sleep_func,
+            on_step=on_step, defer=True,
+            label=None if own else 'the speed dial')
 
     def sequence_for_step(self, step, fallback_name):
         """The sequence that carries out one step, named so it can be resumed.
@@ -1342,9 +1530,12 @@ class ParagonHome(object):
             return False, 'Paragon Home will not unlock a door by voice'
 
         label = sequence_lib.describe_step(step, self._step_target(step))
+        sequence = self.sequence_for_step(step, label)
+        own = self.sequence_by_name(sequence.get('name')) is sequence
         ran = self.run_sequence(
-            self.sequence_for_step(step, label), announce=announce,
-            sleep_func=sleep_func, on_step=on_step, defer=True)
+            sequence, announce=announce, sleep_func=sleep_func,
+            on_step=on_step, defer=True,
+            label=None if own else 'a phrase')
         return bool(ran), label if ran else '%s did nothing' % label
 
     # -- sequences part way through a long pause ----------------------------
@@ -1560,7 +1751,9 @@ class ParagonHome(object):
             utils.log('Sequence "%s" is due (%s)'
                       % (sequence['name'], sequence_lib.describe_schedule(sequence)))
             self.run_sequence(sequence, announce=True, sleep_func=sleep_func,
-                            on_step=on_step, defer=True)
+                              on_step=on_step, defer=True,
+                              label=self.scheduled_label(sequence['name'],
+                                                         moment))
             ran.append(sequence['name'])
         return ran
 
@@ -1764,7 +1957,9 @@ class ParagonHome(object):
             utils.log('%s phase %d (%s) is due: %s'
                       % (rerack['name'], number, at_time, name))
             self.run_sequence(sequence, announce=True, sleep_func=sleep_func,
-                              on_step=on_step, defer=True)
+                              on_step=on_step, defer=True,
+                              label=self.scheduled_label(
+                                  sequence['name'], moment, rerack['name']))
             ran.append('%s phase %d' % (rerack['name'], number))
         return ran
 

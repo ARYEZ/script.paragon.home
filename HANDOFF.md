@@ -207,6 +207,27 @@ match ignores space and case); a missing hour raises ControlError naming it.
 hour_clip_sets offers 'PREFIX (the clip for the hour)' for any prefix with two
 or more hour-named clips.
 
+2.83.0: beacon alerts (beaconwatch.BeaconWatch, 2 misses, 30 s, reminders).
+2.84.0: the beacon alerts grew into a whole-home network watch (Aryez: "make
+it like a whole home network monitoring system"). netwatch.NetworkWatch.round
+runs once a minute on service.NetworkPoller's thread, master only: this box's
+address -> router (knock 80/443/53) -> internet (1.1.1.1/8.8.8.8) -> DNS (own
+lookups + router's DNS + 1.1.1.1) -> NAS -> Transit's boxes (places.json in
+Transit's profile, less 'local' and this box's address; JSONRPC.Ping on
+Transit's rpc_port/user/password, any HTTP answer = up) -> beacons (GET
+/status) -> device1-3. Knock/DNS adapted from Transit's network.py. Behind a
+failed router everything is None (BeaconWatch.observe: neither counts nor
+answers). Lights: Hub.turn -> on_power -> ParagonHome.note_power writes
+power_log.json {id: power, at, by, name}; `by` from sent_by() contexts
+(outermost named wins; 'the phone'/'the Kodi menu' generic; pump, playback
+and cycle start fresh); scheduled runs say "Name, <today's rerack or TV
+preset>". Judged on the service's ADDRESS_CHECK sweep (take_reading), LAN
+only (can_locate, not cloud), last command on, reading newer than it; LIGHT
+words. A satellite forwards its notes to the master's web remote
+('power_note', token header). History/CSV/status in profile/network/. Web
+remote Network tab (snapshot 'network' = netwatch.view), Kodi menu Network
+entry. Settings - Network watch; beacon_alerts/beacon_alert_repeat ids kept.
+
 Future, agreed in outline: a mic Pi (Pi 4) with wake word "Aurora" sending
 text to a `say` endpoint on the web remote, matched by the phrase book
 (`voice.py`, exact match after normalisation, aliases per action).

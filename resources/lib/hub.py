@@ -65,7 +65,7 @@ class Hub(object):
     """The set of drivers, addressed as one device layer."""
 
     def __init__(self, drivers=None, log_func=None, allow_unlock=False,
-                 confirm_unlock=False, on_moved=None):
+                 confirm_unlock=False, on_moved=None, on_power=None):
         # Whether this box may open a door. One flag, checked in one place, so
         # that the menus, the web remote and a sequence are all answered the
         # same way and none of them can be the exception. Off unless the box
@@ -109,6 +109,12 @@ class Hub(object):
         # When each device was last looked for, by device id. See
         # LOCATE_HOLDOFF.
         self._looked_for = {}
+        # Told of every power command a device accepted, so whoever keeps the
+        # house's record of what was last switched on can write it down --
+        # the network watch asks it which lights should be on (netwatch.py).
+        # Unlike last_told above that record is kept on disk: "Rising turned
+        # the hall lamp on at five" is still true after a restart.
+        self._on_power = on_power or (lambda device, on: None)
 
     def _remember(self, device, **what):
         """Note what a device was just told, after it accepted it."""
@@ -226,6 +232,13 @@ class Hub(object):
         # the device was told, and remembering it would be remembering a
         # failure as a success.
         self._remember(device, power='on' if on else 'off')
+        try:
+            self._on_power(device, bool(on))
+        except Exception as exc:
+            # The light did as it was told; failing to write that down must
+            # not turn the command into an error.
+            self._log('Could not note %s being switched: %s'
+                      % (device.name, exc))
         return answer
 
     def set_brightness(self, device, percent):

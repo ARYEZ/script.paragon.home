@@ -96,10 +96,31 @@ the add-on ships a single locale.
                  default="false"/>
     </category>
 
-    <category label="Beacons">
-        <setting type="lsep" label="Beacon alerts: a notice when a beacon stops answering, and when it is back (on the master only)"/>
-        <setting id="beacon_alerts" type="bool" label="Alert when a beacon goes offline" default="true"/>
-        <setting id="beacon_alert_repeat" type="slider" label="Remind while it stays offline (minutes, 0 = never)" default="5" range="0,5,60" option="int"/>
+    <category label="Network watch">
+        <!-- Watched from the master only, once a minute, inside out: with
+             the router down nothing behind it is said. The beacon alerts
+             became this in 2.84.0, and keep their two ids (beacon_alerts,
+             beacon_alert_repeat) so a house that had set them keeps them.
+             A blank address leaves that thing out. -->
+        <setting type="lsep" label="Says on the TV when something stops answering, and when it is back (from the master only)"/>
+        <setting id="network_watch" type="bool" label="Watch the network" default="true"/>
+        <setting id="beacon_alert_repeat" type="slider" label="Remind while it stays offline (minutes, 0 = never)" default="5" range="0,5,60" option="int" enable="eq(-1,true)"/>
+        <setting id="router_address" type="text" label="Router (blank = not watched)" default="10.0.0.1" enable="eq(-2,true)"/>
+        <setting id="watch_internet" type="bool" label="The internet" default="true" enable="eq(-3,true)"/>
+        <setting id="watch_dns" type="bool" label="Name lookups (DNS)" default="true" enable="eq(-4,true)"/>
+        <setting id="nas_name" type="text" label="NAS name" default="NAS" enable="eq(-5,true)"/>
+        <setting id="nas_address" type="text" label="NAS address (blank = not watched)" default="10.0.0.39" enable="eq(-6,true)"/>
+        <setting id="watch_boxes" type="bool" label="TV boxes (Paragon Transit's list)" default="true" enable="eq(-7,true)"/>
+        <setting id="beacon_alerts" type="bool" label="Beacons" default="true" enable="eq(-8,true)"/>
+        <setting id="watch_lights" type="bool" label="Lights and plugs that should be on" default="true" enable="eq(-9,true)"/>
+        <setting type="lsep" label="Other devices to watch"/>
+        <setting id="device1_name" type="text" label="Device 1 name" default=""/>
+        <setting id="device1_address" type="text" label="Device 1 address" default=""/>
+        <setting id="device2_name" type="text" label="Device 2 name" default=""/>
+        <setting id="device2_address" type="text" label="Device 2 address" default=""/>
+        <setting id="device3_name" type="text" label="Device 3 name" default=""/>
+        <setting id="device3_address" type="text" label="Device 3 address" default=""/>
+        <setting id="network_days" type="slider" label="Keep the history for (days)" default="14" range="1,1,60" option="int"/>
     </category>
 
     <category label="Satellite">
