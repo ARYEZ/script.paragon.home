@@ -96,6 +96,12 @@ the add-on ships a single locale.
                  default="false"/>
     </category>
 
+    <category label="Beacons">
+        <setting type="lsep" label="Beacon alerts: a notice when a beacon stops answering, and when it is back (on the master only)"/>
+        <setting id="beacon_alerts" type="bool" label="Alert when a beacon goes offline" default="true"/>
+        <setting id="beacon_alert_repeat" type="slider" label="Remind while it stays offline (minutes, 0 = never)" default="5" range="0,5,60" option="int"/>
+    </category>
+
     <category label="Satellite">
         <setting id="satellite_mode" type="bool"
                  label="This box follows a master box"

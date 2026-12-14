@@ -1686,6 +1686,24 @@ table follows, for the same reason.
 
 ---
 
+
+### Beacon alerts
+
+The master asks every beacon what it is doing once a minute. One that misses
+two answers in a row -- unplugged, off the Wi-Fi, its script stopped -- is
+said to be offline on the TV, for 30 seconds:
+
+    Beacon1 is offline
+    Beacon1 is still offline: Current Downtime 6 minutes
+    Beacon1 is back online: Total Downtime 13 minutes
+
+The reminder comes every 5 minutes while it stays gone, and the last one when
+it answers again, with how long it was away counted from the first missed
+answer. These are the words Paragon Transit uses for a Kodi box, so the two
+read alike. **Settings - Beacons** switches the alerts off and sets the
+reminder (0 for none). A satellite asks nothing and says nothing: the master
+watches the beacons, or every TV in the house would say it.
+
 ## Smart plugs (Tuya)
 
 Everything Tuya-branded is the same platform underneath, whatever the box

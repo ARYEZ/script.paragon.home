@@ -4542,6 +4542,166 @@ class TestSkippingOneRun(unittest.TestCase):
                           '11:59 pm'])
 
 
+class TestTheBeaconWatch(unittest.TestCase):
+    """Aryez: Paragon Home says when a beacon goes offline, as Transit does
+    for a box -- once, again every few minutes while it stays gone, and when
+    it is back with how long it was away. Only on the master."""
+
+    def setUp(self):
+        clean_profile()
+        xbmcaddon.reset()
+        xbmcgui.reset()
+        for name in ('addon_utils', 'paragon_home', 'beaconwatch', 'service'):
+            if name in sys.modules:
+                del sys.modules[name]
+        import beaconwatch
+
+        self.beaconwatch = beaconwatch
+        self.now = [1000.0]
+
+    def tearDown(self):
+        clean_profile()
+
+    def watch(self, repeat=5):
+        return self.beaconwatch.BeaconWatch(repeat, clock=lambda: self.now[0])
+
+    def round(self, watch, answered, minutes=1):
+        self.now[0] += minutes * 60
+        return watch.check([('B1', 'Beacon1', answered)])
+
+    def test_two_missed_answers_in_a_row_are_an_alert(self):
+        watch = self.watch()
+        self.assertEqual(self.round(watch, False), [],
+                         'one missed answer was called offline')
+        self.assertEqual(self.round(watch, True), [])
+        self.assertEqual(self.round(watch, False), [])
+        self.assertEqual(self.round(watch, False), ['Beacon1 is offline'])
+        self.assertEqual(self.round(watch, False), [], 'said it twice')
+
+    def test_it_is_reminded_while_gone_and_told_when_back(self):
+        watch = self.watch(repeat=5)
+        self.round(watch, False)
+        self.assertEqual(self.round(watch, False), ['Beacon1 is offline'])
+        for _ in range(4):
+            self.assertEqual(self.round(watch, False), [])
+        # five minutes after the alert; gone since the first missed answer
+        self.assertEqual(self.round(watch, False),
+                         ['Beacon1 is still offline: Current Downtime 6 minutes'])
+        self.round(watch, False)
+        self.assertEqual(self.round(watch, True),
+                         ['Beacon1 is back online: Total Downtime 8 minutes'])
+        self.assertEqual(self.round(watch, True), [])
+
+    def test_no_reminders_when_set_to_never(self):
+        watch = self.watch(repeat=0)
+        self.round(watch, False)
+        self.round(watch, False)
+        said = [self.round(watch, False) for _ in range(20)]
+        self.assertEqual([line for lines in said for line in lines], [])
+        self.assertEqual(self.round(watch, True),
+                         ['Beacon1 is back online: Total Downtime 22 minutes'])
+
+    def test_a_single_miss_then_an_answer_says_nothing(self):
+        watch = self.watch()
+        self.round(watch, False)
+        self.assertEqual(self.round(watch, True), [],
+                         'back online after never being offline')
+
+    def test_a_beacon_taken_off_the_list_is_forgotten(self):
+        watch = self.watch()
+        self.round(watch, False)
+        self.round(watch, False)
+        self.now[0] += 60
+        self.assertEqual(watch.check([]), [])
+        self.assertEqual(self.round(watch, True), [],
+                         'a beacon added back was said to be back online')
+
+    def test_minutes_read_as_words(self):
+        self.assertEqual(self.beaconwatch.minutes(30), '1 minute')
+        self.assertEqual(self.beaconwatch.minutes(61), '1 minute')
+        self.assertEqual(self.beaconwatch.minutes(150), '3 minutes')
+
+    # -- the service's side ---------------------------------------------------
+
+    def poller(self, answers):
+        import service
+        from speaker_lan import SpeakerError
+
+        class Transport(object):
+            asked = []
+
+            def status(self, ip, port):
+                Transport.asked.append((ip, port))
+                if not answers.get(ip, True):
+                    raise SpeakerError('timed out')
+                return {}
+
+        svc = service.GoveeService()
+        svc._app = self.app_with_beacons()
+        poller = service.BeaconPoller(svc, transport=Transport())
+        poller.watch.clock = lambda: self.now[0]
+        return svc, poller, Transport
+
+    def app_with_beacons(self):
+        from paragon_home import ParagonHome
+
+        app = ParagonHome()
+        app._devices = [
+            Device('B1', name='Beacon1', driver='speaker', ip='10.0.0.60',
+                   driver_data={'port': 9000}),
+            Device('B2', name='Beacon2', driver='speaker', ip='10.0.0.61'),
+            Device('B3', name='Unplaced', driver='speaker', ip=''),
+            Device('B4', name='Off', driver='speaker', ip='10.0.0.63',
+                   enabled=False),
+            Device('LAMP', name='Hall Lamp', ip='10.0.0.70', lan=True)]
+        return app
+
+    def test_each_beacon_is_asked_on_its_own_port(self):
+        svc, poller, transport = self.poller({})
+        poller.poll()
+        self.assertEqual(transport.asked,
+                         [('10.0.0.60', 9000), ('10.0.0.61', 8766)])
+
+    def test_the_alert_is_shown_from_the_service_loop_for_30_seconds(self):
+        import addon_utils
+
+        svc, poller, _ = self.poller({'10.0.0.61': False})
+        svc._beacons = poller
+        shown = []
+        addon_utils.force_notify = lambda message, heading=None, millis=4000, \
+            icon=None: shown.append((message, millis))
+        for _ in range(2):
+            self.now[0] += 60
+            poller.poll()
+        self.assertEqual(shown, [], 'shown from the thread, not the loop')
+        svc._check_beacons()
+        self.assertEqual(shown, [('Beacon2 is offline', 30000)])
+        svc._check_beacons()
+        self.assertEqual(len(shown), 1, 'shown twice')
+
+    def test_a_satellite_watches_no_beacons(self):
+        svc, poller, transport = self.poller({'10.0.0.61': False})
+        xbmcaddon.SETTINGS['satellite_mode'] = 'true'
+        self.assertEqual(poller.beacons(), [])
+        poller.poll()
+        self.assertEqual(transport.asked, [])
+
+    def test_the_alerts_can_be_switched_off(self):
+        svc, poller, transport = self.poller({'10.0.0.61': False})
+        xbmcaddon.SETTINGS['beacon_alerts'] = 'false'
+        poller.poll()
+        self.assertEqual(transport.asked, [])
+
+    def test_the_reminder_follows_its_setting(self):
+        svc, poller, _ = self.poller({'10.0.0.61': False})
+        xbmcaddon.SETTINGS['beacon_alert_repeat'] = '0'
+        poller.poll()
+        self.assertEqual(poller.watch.repeat, 0)
+        xbmcaddon.SETTINGS['beacon_alert_repeat'] = '10'
+        poller.poll()
+        self.assertEqual(poller.watch.repeat, 600)
+
+
 class TestTheDoorWatch(unittest.TestCase):
     """Aryez: every time the door is unlocked -- by key, keypad or app, not by
     Paragon Home -- a beacon says something, except in quiet hours; and a

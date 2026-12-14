@@ -56,6 +56,10 @@ ADDRESS_CHECK_SECONDS = 600
 # seconds of the door being unlocked.
 DOOR_POLL_SECONDS = 15
 
+# How often each beacon is asked whether it is still there (beaconwatch.py).
+# One short HTTP exchange per beacon; two missed in a row is an alert.
+BEACON_CHECK_SECONDS = 60
+
 EVENT_PLAY = 'play'
 EVENT_PAUSE = 'pause'
 EVENT_STOP = 'stop'
@@ -167,6 +171,81 @@ class DoorPoller(object):
         return taken
 
 
+class BeaconPoller(object):
+    """Asks every beacon what it is doing once a BEACON_CHECK_SECONDS, on its
+    own thread (an unplugged one takes the whole timeout to not answer), and
+    keeps the notices for the service loop to show -- see
+    GoveeService._check_beacons and beaconwatch.BeaconWatch."""
+
+    def __init__(self, service, transport=None):
+        import beaconwatch
+
+        self.service = service
+        self.watch = beaconwatch.BeaconWatch()
+        self.transport = transport
+        self._found = []
+        self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name='beacon watch')
+        self._thread.daemon = True
+        self._thread.start()
+
+    def stop(self):
+        self._stopping.set()
+
+    def _run(self):
+        while not self._stopping.wait(BEACON_CHECK_SECONDS):
+            try:
+                self.poll()
+            except Exception as exc:
+                utils.log('Beacon watch: %s' % exc)
+
+    def beacons(self):
+        """The beacons to watch: none on a satellite (the master watches them,
+        or every television in the house would say so), none with the alerts
+        switched off."""
+        app = self.service.app
+        if app.satellite_mode or not utils.get_bool('beacon_alerts', True):
+            return []
+        return [device for device in app.enabled_devices
+                if device.driver == 'speaker' and device.ip]
+
+    def poll(self):
+        """One round: each beacon asked once. The notices it gave."""
+        from speaker_driver import SpeakerDriver
+        from speaker_lan import SpeakerError, SpeakerTransport
+
+        transport = self.transport or SpeakerTransport(timeout=4.0)
+        self.watch.repeat = max(0, utils.get_int('beacon_alert_repeat', 5)) * 60
+        answers = []
+        for device in self.beacons():
+            try:
+                transport.status(device.ip, SpeakerDriver._port(device))
+                answered = True
+            except SpeakerError as exc:
+                utils.debug('Beacon watch: %s did not answer: %s'
+                            % (device.name, exc))
+                answered = False
+            answers.append((device.device_id, device.name or device.ip,
+                            answered))
+        found = self.watch.check(answers)
+        if found:
+            with self._lock:
+                self._found.extend(found)
+        return found
+
+    def take(self):
+        """The notices since the last take, oldest first."""
+        with self._lock:
+            taken, self._found = self._found, []
+        return taken
+
+
 class GoveeService(xbmc.Monitor):
     """Applies scenes in response to playback, on its own thread."""
 
@@ -192,6 +271,7 @@ class GoveeService(xbmc.Monitor):
         # does not rebuild it. See _apply_remote_settings.
         self._remote_signature = None
         self._door = DoorPoller(self)
+        self._beacons = BeaconPoller(self)
         self.player = GoveePlayer().attach(self)
 
     # -- lifecycle ---------------------------------------------------------
@@ -547,6 +627,15 @@ class GoveeService(xbmc.Monitor):
             self._mark_sequence(False)
         return ran
 
+    def _check_beacons(self):
+        """The beacon watch's notices, shown from this loop rather than from
+        its thread. On screen for 30 seconds, whatever the notifications
+        setting says: an alert that can be missed is no alert (the beacon
+        alerts have their own switch)."""
+        for message in self._beacons.take():
+            utils.log('Beacon watch: %s' % message)
+            utils.force_notify(message, millis=30000)
+
     def _check_door(self):
         """Run whatever the door watch has seen since the last look.
 
@@ -609,6 +698,7 @@ class GoveeService(xbmc.Monitor):
                 utils.log('Startup discovery failed: %s' % exc, xbmc.LOGERROR)
 
         self._door.start()
+        self._beacons.start()
 
         while not self.abortRequested():
             # Cycling scenes are stepped here rather than on a timer of their
@@ -633,6 +723,11 @@ class GoveeService(xbmc.Monitor):
                 utils.log('Door watch failed: %s' % exc, xbmc.LOGERROR)
 
             try:
+                self._check_beacons()
+            except Exception as exc:
+                utils.log('Beacon alerts failed: %s' % exc, xbmc.LOGERROR)
+
+            try:
                 self._check_satellite()
             except Exception as exc:
                 utils.log('Satellite sync failed: %s' % exc, xbmc.LOGERROR)
@@ -653,6 +748,7 @@ class GoveeService(xbmc.Monitor):
                 break
 
         self._door.stop()
+        self._beacons.stop()
 
         # Before the log line: a phone waiting on a command should be told the
         # service has gone rather than sit there until its own timeout.
